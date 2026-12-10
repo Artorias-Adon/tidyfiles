@@ -7,11 +7,11 @@ top of the same tested functions.
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 import shutil
 import stat
+import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
@@ -20,6 +20,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterable
 
+from .archives import (
+    TOOL_LABELS, ArchiveAction, TransferCancelled, check_cancel, extract_archive, plan_archive,
+)
 from .categories import CATEGORIES, CATEGORY_BY_KEY, Category, category_for
 from .paths import reports_dir, resolve_path
 
@@ -97,6 +100,11 @@ class ScanResult:
 class PlannedFile:
     entry: FileEntry
     target_dir: Path
+    archive: ArchiveAction | None = None
+
+    @property
+    def target(self) -> Path:
+        return self.target_dir / (self.archive.folder if self.archive else self.entry.source.name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +137,7 @@ class FileOutcome:
 
     @property
     def ok(self) -> bool:
-        return self.status in {"copied", "moved"}
+        return self.status in {"copied", "moved", "extracted"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +169,11 @@ class ExecutionResult:
 
     @property
     def completed(self) -> int:
-        return self.copied + self.moved
+        return self.copied + self.moved + self.extracted
+
+    @property
+    def extracted(self) -> int:
+        return sum(item.status == "extracted" for item in self.outcomes)
 
     @property
     def skipped(self) -> int:
@@ -256,12 +268,17 @@ class Organizer:
         *,
         categorized: bool = True,
         selected_categories: Iterable[str] | None = None,
+        extract: bool = False,
+        archive_tool: str = "auto",
+        seven_zip: str = "",
     ) -> Plan:
         """Turn a scan into a deterministic plan without touching the disk."""
 
         if not str(destination).strip():
             raise OrganizerError("请选择输出文件夹。")
         destination_path = resolve_path(destination)
+        if archive_tool not in TOOL_LABELS:
+            raise OrganizerError(f"未知的解压工具：{archive_tool}")
         if destination_path == scan.source:
             raise OrganizerError("输出文件夹不能与源文件夹相同，请选择其他位置。")
 
@@ -281,7 +298,10 @@ class Organizer:
                 target_dir = destination_path / entry.category.folder
             else:
                 target_dir = destination_path
-            planned.append(PlannedFile(entry, target_dir))
+            archive = None
+            if extract and entry.category.key == "archives":
+                archive = plan_archive(entry.source, archive_tool, seven_zip)
+            planned.append(PlannedFile(entry, target_dir, archive))
 
         return Plan(
             source=scan.source,
@@ -296,18 +316,21 @@ class Organizer:
         plan: Plan,
         *,
         operation: Operation | str = Operation.COPY,
+        delete_source: bool = False,
         conflict: ConflictPolicy | str = ConflictPolicy.RENAME,
         progress: Callable[[ProgressEvent], None] | None = None,
         cancel_event: threading.Event | None = None,
         save_report: bool = True,
         reports_directory: str | os.PathLike[str] | None = None,
     ) -> ExecutionResult:
-        """Execute a plan, collecting per-file failures instead of aborting."""
+        """Execute a plan. Only delete_source=True authorizes source removal."""
 
         try:
-            operation = Operation(operation)
+            Operation(operation)
         except ValueError as error:
             raise OrganizerError(f"未知的操作方式：{operation}") from error
+        # Old callers and saved move preferences cannot authorize deletion.
+        operation = Operation.MOVE if delete_source is True else Operation.COPY
         try:
             conflict = ConflictPolicy(conflict)
         except ValueError as error:
@@ -315,6 +338,8 @@ class Organizer:
 
         if plan.destination == plan.source:
             raise OrganizerError("输出文件夹不能与源文件夹相同。")
+        if plan.destination.resolve() != plan.destination:
+            raise OrganizerError("输出路径已更改，请重新预览。")
         if plan.destination.exists() and not plan.destination.is_dir():
             raise OrganizerError(f"输出路径已被文件占用：{plan.destination}")
 
@@ -337,22 +362,17 @@ class Organizer:
 
             source = item.entry.source
             category = item.entry.category
-            fallback_target = item.target_dir / source.name
+            fallback_target = item.target
             target = fallback_target
             try:
+                if item.target_dir.resolve() != item.target_dir:
+                    raise OSError("输出目录包含链接或已更改")
+                if item.archive and item.archive.error:
+                    raise OSError(item.archive.error)
+                before = source.lstat()
+                if not stat.S_ISREG(before.st_mode) or source.resolve() != source:
+                    raise OSError("源文件已改变或包含链接")
                 item.target_dir.mkdir(parents=True, exist_ok=True)
-                if not source.is_file():
-                    outcome = FileOutcome(
-                        source,
-                        fallback_target,
-                        category,
-                        item.entry.size,
-                        "failed",
-                        "源文件已不存在或已被修改",
-                    )
-                    outcomes.append(outcome)
-                    self._notify(progress, index + 1, total, outcome)
-                    continue
 
                 if (
                     conflict is ConflictPolicy.OVERWRITE
@@ -362,7 +382,8 @@ class Organizer:
                     target, resolution = fallback_target, "in_place"
                 else:
                     target, resolution = _choose_target(
-                        fallback_target, conflict=conflict, reserved=reserved
+                        fallback_target, conflict=conflict, reserved=reserved,
+                        directory=item.archive is not None,
                     )
                 if resolution in {"skip", "in_place"}:
                     outcome = FileOutcome(
@@ -389,18 +410,30 @@ class Organizer:
                 elif resolution == "overwrite":
                     message = "已覆盖同名文件"
 
-                if operation is Operation.COPY:
-                    _atomic_copy(source, target)
-                    status = "copied"
+                if item.archive:
+                    extract_archive(source, target, item.archive, cancel_event)
+                    status = "extracted"
+                    message = f"{item.archive.backend} 解压完成。{message}"
                 else:
-                    cleanup_error = _move_file(source, target, overwrite=resolution == "overwrite")
-                    if cleanup_error is None:
-                        status = "moved"
-                    else:
-                        status = "failed"
-                        message = f"目标文件已写入，但删除源文件失败：{_friendly_error(cleanup_error)}"
+                    _atomic_copy(source, target, cancel_event, overwrite=resolution == "overwrite")
+                    status = "copied"
 
                 reserved.add(_path_key(target))
+                if operation is Operation.MOVE:
+                    check_cancel(cancel_event)
+                    after = source.lstat()
+                    if (not os.path.samestat(before, after) or before.st_size != after.st_size
+                            or before.st_mtime_ns != after.st_mtime_ns or source.resolve() != source):
+                        raise OSError("目标已写入，源文件发生变化，已保留原件")
+                    check_cancel(cancel_event)
+                    try:
+                        source.unlink()
+                    except OSError as error:
+                        raise OSError(f"目标文件已写入，但删除源文件失败：{_friendly_error(error)}") from error
+                    if item.archive:
+                        message += "已删除原包。"
+                    else:
+                        status = "moved"
                 outcome = FileOutcome(
                     source,
                     target,
@@ -409,7 +442,10 @@ class Organizer:
                     status,
                     message,
                 )
-            except (OSError, shutil.Error) as error:
+            except TransferCancelled:
+                cancelled = True
+                outcome = FileOutcome(source, target, category, item.entry.size, "cancelled", "已取消，保留源文件")
+            except (OSError, shutil.Error, RuntimeError) as error:
                 outcome = FileOutcome(
                     source,
                     target,
@@ -420,6 +456,8 @@ class Organizer:
                 )
             outcomes.append(outcome)
             self._notify(progress, index + 1, total, outcome)
+            if cancelled:
+                break
 
         finished_at = datetime.now().astimezone().isoformat(timespec="seconds")
         result = ExecutionResult(
@@ -484,6 +522,7 @@ class Organizer:
             "source": str(plan.source),
             "destination": str(plan.destination),
             "operation": result.operation.value,
+            "delete_source": result.operation is Operation.MOVE,
             "conflict_policy": result.conflict.value,
             "categorized": plan.categorized,
             "selected_categories": sorted(plan.selected_categories),
@@ -491,6 +530,7 @@ class Organizer:
             "summary": {
                 "planned": len(plan.files),
                 "completed": result.completed,
+                "extracted": result.extracted,
                 "skipped": result.skipped,
                 "failed": result.failed,
                 "bytes": result.total_size,
@@ -540,22 +580,23 @@ def _choose_target(
     *,
     conflict: ConflictPolicy,
     reserved: set[str],
+    directory: bool = False,
 ) -> tuple[Path, str]:
     """Return ``(target, resolution)`` where resolution is normal/skip/overwrite."""
 
     key = _path_key(target)
-    exists = target.exists()
+    exists = os.path.lexists(target)
     if not exists and key not in reserved:
         return target, "normal"
     if conflict is ConflictPolicy.SKIP:
         return target, "skip"
-    if conflict is ConflictPolicy.OVERWRITE and key not in reserved and not target.is_dir():
+    if conflict is ConflictPolicy.OVERWRITE and not directory and key not in reserved and not target.is_dir():
         return target, "overwrite"
 
-    stem, suffix = _split_name(target.name)
+    stem, suffix = (target.name, "") if directory else _split_name(target.name)
     for number in range(1, 100_000):
         candidate = target.with_name(f"{stem} ({number}){suffix}")
-        if not candidate.exists() and _path_key(candidate) not in reserved:
+        if not os.path.lexists(candidate) and _path_key(candidate) not in reserved:
             return candidate, "renamed"
     raise OSError(f"无法为文件生成可用的新名称：{target.name}")
 
@@ -573,35 +614,37 @@ def _path_key(path: Path) -> str:
     return os.path.normcase(os.path.join(os.path.realpath(path.parent), path.name))
 
 
-def _atomic_copy(source: Path, target: Path) -> None:
+def _atomic_copy(
+    source: Path, target: Path, cancel_event: threading.Event | None, *, overwrite: bool
+) -> None:
     """Copy beside the target then atomically swap it into place."""
 
-    partial = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.part")
+    fd, temporary = tempfile.mkstemp(prefix=".tidyfiles-", suffix=".part", dir=target.parent)
+    os.close(fd)
+    partial = Path(temporary)
     try:
         shutil.copy2(source, partial)
-        os.replace(partial, target)
+        check_cancel(cancel_event)
+        if overwrite:
+            os.replace(partial, target)
+        elif os.name == "nt":
+            # Windows rename fails if another run has just used this name.
+            os.rename(partial, target)
+        else:
+            # Reserve the new pathname even on filesystems without hardlinks.
+            with target.open("xb"):
+                pass
+            try:
+                os.replace(partial, target)
+            except OSError:
+                target.unlink()
+                raise
     finally:
         try:
             if partial.exists():
                 partial.unlink()
         except OSError:
             pass
-
-
-def _move_file(source: Path, target: Path, *, overwrite: bool) -> OSError | None:
-    """Move atomically or stage a cross-device copy. Return any cleanup failure."""
-    try:
-        rename = os.replace if overwrite else os.rename
-        rename(source, target)
-    except OSError as error:
-        if error.errno != errno.EXDEV:
-            raise
-        _atomic_copy(source, target)
-        try:
-            source.unlink()
-        except OSError as cleanup_error:
-            return cleanup_error
-    return None
 
 
 def _friendly_error(error: BaseException) -> str:

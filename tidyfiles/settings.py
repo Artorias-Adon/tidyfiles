@@ -43,8 +43,6 @@ def load_settings(path: str | Path | None = None) -> dict[str, Any]:
         value = raw.get(key)
         if isinstance(value, bool):
             values[key] = value
-    if raw.get("operation") in {item.value for item in Operation}:
-        values["operation"] = raw["operation"]
     if raw.get("conflict") in {item.value for item in ConflictPolicy}:
         values["conflict"] = raw["conflict"]
 
@@ -61,7 +59,6 @@ def save_settings(values: dict[str, Any], path: str | Path | None = None) -> boo
         "source": str(values.get("source", "")),
         "destination": str(values.get("destination", "")),
         "recursive": bool(values.get("recursive", True)),
-        "operation": str(values.get("operation", Operation.COPY.value)),
         "conflict": str(values.get("conflict", ConflictPolicy.RENAME.value)),
         "categorized": bool(values.get("categorized", True)),
         "selected_categories": [

@@ -8,12 +8,12 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .archives import TOOL_LABELS
 from .categories import CATEGORIES, resolve_category
 from .organizer import (
     ConflictPolicy,
     Organizer,
     OrganizerError,
-    Operation,
 )
 from .paths import human_size
 
@@ -47,8 +47,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--move",
         action="store_true",
-        help="移动文件而不是复制（会删除源文件）",
+        help="兼容旧脚本。单独使用保留源文件，删除须显式传入 --delete-source",
     )
+    parser.add_argument("--delete-source", action="store_true",
+                        help="成功写入目标后删除该源文件或已完整解压的原包（默认保留）")
+    parser.add_argument("--extract", action="store_true",
+                        help="批量解压压缩包，每包一个目录（默认按普通文件转移）")
+    parser.add_argument("--archive-tool", choices=TOOL_LABELS, default="auto",
+                        help="配合 --extract：auto 自动选择，builtin 解 ZIP/TAR，bsdtar 配合 7-Zip 读 7z/RAR")
+    parser.add_argument("--seven-zip", metavar="PATH", default="",
+                        help="可选，指定用于校验 7z/RAR 的 7z 或 7zz 可执行文件")
     parser.add_argument(
         "--flat",
         action="store_true",
@@ -131,6 +139,10 @@ def _print_plan(plan, scan) -> None:
         print(f"{category.folder:<8}{count:>8}{human_size(size):>12}")
     print("-" * 30)
     print(f"{'合计':<8}{len(plan.files):>8}{human_size(plan.total_size):>12}")
+    for item in plan.files:
+        if item.archive:
+            detail = item.archive.error or f"{item.archive.backend} → {item.target}"
+            print(f"  {item.entry.relative} · {detail}")
     if scan.issues:
         print(f"\n警告：有 {len(scan.issues)} 个项目无法读取或被跳过。")
 
@@ -160,26 +172,31 @@ def main(argv: list[str] | None = None) -> int:
             destination,
             categorized=not args.flat,
             selected_categories=selected,
+            extract=args.extract,
+            archive_tool=args.archive_tool,
+            seven_zip=args.seven_zip,
         )
     except OrganizerError as error:
         print(f"错误：{error}", file=sys.stderr)
         return 2
 
     _print_plan(plan, scan)
+    if args.move and not args.delete_source:
+        print("旧参数 --move 单独使用会保留源文件。删除原件须显式传入 --delete-source。")
+    print("源文件：成功写入后删除" if args.delete_source else "源文件：保留")
     if args.dry_run:
         print("\n[dry-run] 未写入任何文件。")
         return 0
     if not plan.files:
         return 0
 
-    operation = Operation.MOVE if args.move else Operation.COPY
     conflict = ConflictPolicy(args.conflict)
     print(f"\n重复文件：{conflict.label}（{conflict.description}）")
-    print(f"正在{operation.label} {len(plan.files)} 个文件…")
+    print(f"正在整理 {len(plan.files)} 个文件…")
     try:
         result = organizer.execute(
             plan,
-            operation=operation,
+            delete_source=args.delete_source,
             conflict=conflict,
         )
     except OrganizerError as error:

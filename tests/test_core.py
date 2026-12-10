@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import errno
 import json
-import os
 import tempfile
 import threading
 import unittest
@@ -19,7 +18,6 @@ from tidyfiles.categories import (
 from tidyfiles.cli import _configure_output, main as cli_main
 from tidyfiles.organizer import (
     ConflictPolicy,
-    Operation,
     Organizer,
     OrganizerError,
 )
@@ -191,7 +189,7 @@ class ExecuteTests(OrganizerTestCase):
     def test_move_removes_source(self) -> None:
         self.write("photo.jpg", b"image")
         plan = self.make_plan()
-        result = self.organizer.execute(plan, operation=Operation.MOVE, save_report=False)
+        result = self.organizer.execute(plan, delete_source=True, save_report=False)
 
         self.assertEqual(result.moved, 1)
         self.assertFalse((self.source / "photo.jpg").exists())
@@ -248,7 +246,7 @@ class ExecuteTests(OrganizerTestCase):
         target.write_bytes(b"old")
         result = self.organizer.execute(
             self.make_plan(categorized=False),
-            operation="move",
+            delete_source=True,
             conflict="overwrite",
             save_report=False,
         )
@@ -256,36 +254,29 @@ class ExecuteTests(OrganizerTestCase):
         self.assertFalse(source.exists())
         self.assertEqual(target.read_bytes(), b"new")
 
-    def test_move_overwrite_across_devices(self) -> None:
+    def test_failed_staged_copy_preserves_source_and_overwrite_target(self) -> None:
         source = self.write("photo.jpg", b"new")
         self.destination.mkdir()
         target = self.destination / source.name
         target.write_bytes(b"old")
-        replace = os.replace
-
-        def replace_across_devices(src, dst):
-            if src == source:
-                raise OSError(errno.EXDEV, "cross-device move")
-            replace(src, dst)
 
         def incomplete_copy(src, dst):
             dst.write_bytes(b"partial")
             raise OSError(errno.ENOSPC, "disk full")
 
         plan = self.make_plan(categorized=False)
-        with patch("tidyfiles.organizer.os.replace", side_effect=replace_across_devices):
-            with patch("tidyfiles.organizer.shutil.copy2", side_effect=incomplete_copy):
-                failed = self.organizer.execute(
-                    plan, operation="move", conflict="overwrite", save_report=False
-                )
-            self.assertEqual(failed.failed, 1)
-            self.assertEqual(source.read_bytes(), b"new")
-            self.assertEqual(target.read_bytes(), b"old")
-            self.assertEqual(list(self.destination.iterdir()), [target])
-
-            retried = self.organizer.execute(
-                plan, operation="move", conflict="overwrite", save_report=False
+        with patch("tidyfiles.organizer.shutil.copy2", side_effect=incomplete_copy):
+            failed = self.organizer.execute(
+                plan, delete_source=True, conflict="overwrite", save_report=False
             )
+        self.assertEqual(failed.failed, 1)
+        self.assertEqual(source.read_bytes(), b"new")
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertEqual(list(self.destination.iterdir()), [target])
+
+        retried = self.organizer.execute(
+            plan, delete_source=True, conflict="overwrite", save_report=False
+        )
         self.assertEqual(retried.moved, 1)
         self.assertFalse(source.exists())
         self.assertEqual(target.read_bytes(), b"new")
@@ -297,7 +288,7 @@ class ExecuteTests(OrganizerTestCase):
         source = self.write("photo.jpg", b"image")
         self.write("nested/photo.jpg", b"second")
         result = self.organizer.execute(
-            self.make_plan(), operation="move", conflict="overwrite", save_report=False
+            self.make_plan(), delete_source=True, conflict="overwrite", save_report=False
         )
         self.assertEqual(result.skipped, 1)
         self.assertEqual(result.moved, 1)
@@ -310,7 +301,7 @@ class ExecuteTests(OrganizerTestCase):
         pending = self.write("output/photo.jpg", b"original")
         result = self.organizer.execute(
             self.make_plan(categorized=False),
-            operation="move",
+            delete_source=True,
             conflict="overwrite",
             save_report=False,
         )
@@ -319,31 +310,23 @@ class ExecuteTests(OrganizerTestCase):
         self.assertEqual(pending.read_bytes(), b"original")
         self.assertEqual((self.destination / "photo (1).jpg").read_bytes(), b"incoming")
 
-    def test_cross_device_cleanup_failure_is_reported_and_target_is_reserved(self) -> None:
+    def test_cleanup_failure_is_reported_and_target_is_reserved(self) -> None:
         first = self.write("a/photo.jpg", b"first")
         second = self.write("b/photo.jpg", b"second")
         self.destination.mkdir()
         target = self.destination / first.name
         target.write_bytes(b"old")
-        replace = os.replace
         unlink = Path.unlink
-
-        def replace_across_devices(src, dst):
-            if src == first:
-                raise OSError(errno.EXDEV, "cross-device move")
-            return replace(src, dst)
 
         def deny_first_unlink(path, *args, **kwargs):
             if path == first:
                 raise PermissionError("locked")
             return unlink(path, *args, **kwargs)
 
-        with patch("os.replace", side_effect=replace_across_devices), patch.object(
-            Path, "unlink", deny_first_unlink
-        ):
+        with patch.object(Path, "unlink", deny_first_unlink):
             result = self.organizer.execute(
                 self.make_plan(categorized=False),
-                operation="move",
+                delete_source=True,
                 conflict="overwrite",
                 reports_directory=self.root / "reports",
             )
@@ -524,7 +507,7 @@ class SettingsTests(unittest.TestCase):
             self.assertTrue(save_settings(values, path))
             loaded = load_settings(path)
             self.assertEqual(loaded["source"], "C:/in")
-            self.assertEqual(loaded["operation"], "move")
+            self.assertEqual(loaded["operation"], "copy")
             self.assertFalse(loaded["categorized"])
             self.assertEqual(loaded["selected_categories"], ["images"])
 
@@ -545,7 +528,7 @@ class SettingsTests(unittest.TestCase):
             )
             loaded = load_settings(path)
             self.assertEqual(loaded["source"], "C:/in")
-            self.assertEqual(loaded["operation"], "move")
+            self.assertEqual(loaded["operation"], "copy")
 
 
 if __name__ == "__main__":

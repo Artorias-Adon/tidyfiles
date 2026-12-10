@@ -16,6 +16,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
+from .archives import TOOL_LABELS, find_7zip, find_bsdtar
 from .categories import CATEGORIES
 from .organizer import (
     ConflictPolicy,
@@ -76,7 +77,10 @@ class TidyFilesApp:
         self.destination_var = tk.StringVar(value=self.settings["destination"])
         self.recursive_var = tk.BooleanVar(value=self.settings["recursive"])
         self.categorize_var = tk.BooleanVar(value=self.settings["categorized"])
-        self.operation_var = tk.StringVar(value=self.settings["operation"])
+        self.delete_var = tk.BooleanVar(value=False)
+        self.extract_var = tk.BooleanVar(value=False)
+        self.tool_label = tk.StringVar(value=TOOL_LABELS["auto"])
+        self.seven_zip = ""
         self.conflict_var = tk.StringVar(value=self.settings["conflict"])
         self.conflict_label_var = tk.StringVar(
             value=CONFLICT_LABELS[self.settings["conflict"]]
@@ -92,6 +96,8 @@ class TidyFilesApp:
         self.scanning = False
         self._scan_started = 0.0
         self._last_scanned_source = ""
+        self._scan_exclusion: Path | None = None
+        self._rescan_timer: str | None = None
         self._category_sizes: dict[str, int] = {}
         self._preview_row_count = 0
 
@@ -106,7 +112,6 @@ class TidyFilesApp:
         self._configure_styles()
         self._build_ui()
         self._restore_geometry()
-        self._sync_operation_buttons()
         self._toggle_categorize()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -625,32 +630,10 @@ class TidyFilesApp:
 
         controls = tk.Frame(inner, bg=CARD)
         controls.pack(fill="x", pady=(9, 0))
-        tk.Label(
-            controls, text="操作", bg=CARD, fg=MUTED, font=self.fonts["small"]
-        ).pack(side="left", padx=(4, 6))
-        self.copy_btn = RoundedButton(
-            controls,
-            "复制 · 保留原件",
-            lambda: self._set_operation(Operation.COPY.value),
-            font=self.fonts["button_small"],
-            width=116,
-            height=31,
-            kind="primary",
-            radius=7,
+        self.delete_check = self._flat_checkbox(
+            controls, "转移成功后删除源文件", self.delete_var, self._refresh_preview
         )
-        self.copy_btn.pack(side="left")
-        self.move_btn = RoundedButton(
-            controls,
-            "移动",
-            lambda: self._set_operation(Operation.MOVE.value),
-            font=self.fonts["button_small"],
-            width=58,
-            height=31,
-            kind="secondary",
-            radius=7,
-        )
-        self.move_btn.pack(side="left", padx=(5, 0))
-
+        self.delete_check.pack(side="left")
         tk.Label(
             controls,
             text="重复文件",
@@ -669,6 +652,24 @@ class TidyFilesApp:
         )
         self.conflict_combo.pack(side="left")
         self.conflict_combo.bind("<<ComboboxSelected>>", self._on_conflict_changed)
+
+        extraction = tk.Frame(inner, bg=CARD)
+        extraction.pack(fill="x", pady=(5, 0))
+        self.extract_check = self._flat_checkbox(
+            extraction, "批量解压", self.extract_var, self._on_archive_changed
+        )
+        self.extract_check.pack(side="left")
+        tk.Label(extraction, text="解压工具", bg=CARD, fg=MUTED,
+                 font=self.fonts["small"]).pack(side="left", padx=(18, 6))
+        self.tool_combo = ttk.Combobox(
+            extraction, textvariable=self.tool_label, state="disabled", width=12,
+            values=list(TOOL_LABELS.values()), style="Tidy.TCombobox", font=self.fonts["small"],
+        )
+        self.tool_combo.pack(side="left")
+        self.tool_combo.bind("<<ComboboxSelected>>", self._on_archive_changed)
+        self.tool_browse = self._link_button(extraction, "选择 7-Zip…", self._choose_7zip)
+        self.tool_browse.configure(state="disabled")
+        self.tool_browse.pack(side="left", padx=6)
 
     def _build_category_card(self, parent: tk.Misc) -> None:
         card = self._card(parent)
@@ -695,28 +696,6 @@ class TidyFilesApp:
             anchor="w",
         )
         self.category_hint.pack(fill="x", padx=(2, 0), pady=(2, 5))
-
-        note = tk.Frame(
-            inner,
-            bg="#F8FAFE",
-            highlightbackground="#EDF1F8",
-            highlightthickness=1,
-        )
-        note.pack(side="bottom", fill="x", pady=(8, 0))
-        tk.Label(
-            note,
-            text="小提示",
-            bg="#F8FAFE",
-            fg=ACCENT,
-            font=self.fonts["tiny"],
-        ).pack(side="left", padx=(9, 7), pady=5)
-        tk.Label(
-            note,
-            text="建议先用「复制」保留原件；整理记录可随时查看。",
-            bg="#F8FAFE",
-            fg=MUTED,
-            font=self.fonts["tiny"],
-        ).pack(side="left", pady=5)
 
         chips = tk.Frame(inner, bg=CARD)
         chips.pack(fill="both", expand=True)
@@ -759,6 +738,7 @@ class TidyFilesApp:
             fg=TEXT,
             font=self.fonts["section"],
         ).pack(side="left")
+        self.archive_details = self._link_button(header, "解压清单", self._show_archive_details)
         live = tk.Frame(header, bg="#F3FBF7", padx=7, pady=2)
         live.pack(side="right")
         tk.Label(
@@ -1054,8 +1034,21 @@ class TidyFilesApp:
         self._destination_changed()
 
     def _destination_changed(self) -> None:
+        if self._rescan_timer:
+            self.root.after_cancel(self._rescan_timer)
+            self._rescan_timer = None
+        if self._last_scanned_source or self.scanning:
+            if self._nested_output() != self._scan_exclusion:
+                self._rescan_timer = self.root.after(350, lambda: self._start_scan(force=True))
         self._refresh_preview()
         self._update_start_state()
+
+    def _nested_output(self) -> Path | None:
+        source = self._source_path()
+        destination = self._destination_path()
+        if source and destination and source in destination.parents:
+            return destination
+        return None
 
     def _on_recursive_changed(self) -> None:
         if self.busy:
@@ -1063,16 +1056,60 @@ class TidyFilesApp:
         if self.scan_result is not None:
             self._start_scan(force=True)
 
-    def _set_operation(self, value: str) -> None:
-        if self.busy:
-            return
-        self.operation_var.set(value)
-        self._sync_operation_buttons()
+    def _on_archive_changed(self, _event=None) -> None:
+        enabled = self.extract_var.get()
+        if enabled:
+            external = find_bsdtar() and find_7zip(self.seven_zip)[0]
+            choices = [label for key, label in TOOL_LABELS.items() if key != "bsdtar" or external]
+            self.tool_combo.configure(values=choices)
+        self.tool_combo.configure(state="readonly" if enabled else "disabled")
+        self.tool_browse.configure(state="normal" if enabled and find_bsdtar() else "disabled")
+        self._refresh_preview()
 
-    def _sync_operation_buttons(self) -> None:
-        copying = self.operation_var.get() == Operation.COPY.value
-        self.copy_btn.set_kind("primary" if copying else "secondary")
-        self.move_btn.set_kind("secondary" if copying else "primary")
+    def _choose_7zip(self) -> None:
+        path = filedialog.askopenfilename(title="选择 7-Zip 命令行程序（7z 或 7zz）", parent=self.root)
+        if not path:
+            return
+        if not find_7zip(path)[0]:
+            messagebox.showerror("工具不可用", "未检测到 7-Zip 的 7z/RAR 解码器。", parent=self.root)
+            return
+        self.seven_zip = path
+        if self.tool_label.get() == TOOL_LABELS["builtin"]:
+            self.tool_label.set(TOOL_LABELS["auto"])
+        self._on_archive_changed()
+
+    def _build_plan(self, destination: Path) -> Plan:
+        tool = next(key for key, label in TOOL_LABELS.items() if label == self.tool_label.get())
+        return self.organizer.build_plan(
+            self.scan_result, destination, categorized=self.categorize_var.get(),
+            selected_categories=self._selected_categories(), extract=self.extract_var.get(),
+            archive_tool=tool,
+            seven_zip=self.seven_zip,
+        )
+
+    def _show_archive_details(self) -> None:
+        destination = self._destination_path()
+        if self.scan_result is None or destination is None:
+            return
+        try:
+            plan = self._build_plan(destination)
+        except OrganizerError as error:
+            messagebox.showerror("解压清单", str(error), parent=self.root)
+            return
+        window = tk.Toplevel(self.root)
+        window.title("解压清单")
+        window.transient(self.root)
+        text = tk.Text(window, wrap="word", width=74, height=18, padx=12, pady=10)
+        scroll = ttk.Scrollbar(window, command=text.yview)
+        scroll.pack(side="right", fill="y")
+        text.configure(yscrollcommand=scroll.set)
+        text.pack(fill="both", expand=True)
+        text.insert("end", "预计输出目录（同名按所选策略处理）\n\n")
+        for item in plan.files:
+            if item.archive:
+                detail = item.archive.error or f"{item.archive.backend} → {item.target}"
+                text.insert("end", f"{item.entry.relative}\n  {detail}\n\n")
+        text.configure(state="disabled")
 
     def _on_conflict_changed(self, _event=None) -> None:
         label = self.conflict_label_var.get()
@@ -1169,10 +1206,8 @@ class TidyFilesApp:
         self._scan_started = time.perf_counter()
         self.scan_token = token
         self._scanning_ui()
-        destination = self._destination_path()
-        exclude = []
-        if destination is not None and destination != source:
-            exclude.append(destination)
+        self._scan_exclusion = self._nested_output()
+        exclude = [self._scan_exclusion] if self._scan_exclusion else []
         recursive = self.recursive_var.get()
 
         def work() -> None:
@@ -1287,6 +1322,7 @@ class TidyFilesApp:
             text=tail_ellipsis(str(destination), 68) if destination else "—"
         )
 
+        self.archive_details.pack_forget()
         if self.scan_result is None:
             self.total_label.configure(text="0")
             self.total_caption.configure(text="个文件待整理")
@@ -1327,6 +1363,15 @@ class TidyFilesApp:
         self.size_stat.configure(text=human_size(total_size))
         self.type_stat.configure(text=f"{distinct_types} 种")
 
+        if self.extract_var.get() and destination and destination != self.scan_result.source:
+            packages = [item.archive for item in self._build_plan(destination).files if item.archive]
+            if packages:
+                unavailable = sum(bool(package.error) for package in packages)
+                caption = f"解压清单 · {len(packages)} 包"
+                if unavailable:
+                    caption += f" · {unavailable} 不可用"
+                self.archive_details.configure(text=caption)
+                self.archive_details.pack(side="right", padx=5)
         for index, (name, count, size) in enumerate(rows):
             tag = "even" if index % 2 == 0 else "odd"
             self.tree.insert(
@@ -1415,7 +1460,8 @@ class TidyFilesApp:
                 "无法开始", "请先选择一个有效的源文件夹。", parent=self.root
             )
             return
-        if self.scan_result is None or self._last_scanned_source != str(source):
+        if (self.scan_result is None or self._last_scanned_source != str(source)
+                or self._nested_output() != self._scan_exclusion):
             self._set_status(
                 "warning", "源文件夹有变化", "正在重新扫描，请确认预览后再次开始"
             )
@@ -1436,14 +1482,7 @@ class TidyFilesApp:
             return
 
         try:
-            plan = self.organizer.build_plan(
-                self.scan_result,
-                destination,
-                categorized=self.categorize_var.get(),
-                selected_categories=(
-                    self._selected_categories() if self.categorize_var.get() else None
-                ),
-            )
+            plan = self._build_plan(destination)
         except OrganizerError as error:
             messagebox.showerror("无法开始", str(error), parent=self.root)
             return
@@ -1456,18 +1495,18 @@ class TidyFilesApp:
             )
             return
 
-        operation = Operation(self.operation_var.get())
+        operation = Operation.MOVE if self.delete_var.get() else Operation.COPY
         conflict = ConflictPolicy(self.conflict_var.get())
-        mode = "复制" if operation is Operation.COPY else "移动"
-        note = ""
-        if operation is Operation.MOVE:
-            note = "\n\n注意：移动会把源文件从原位置移除，建议先确认预览。"
+        note = "成功写入后删除原件" if self.delete_var.get() else "保留原件"
+        packages = sum(item.archive is not None for item in plan.files)
+        if packages:
+            note += f"。批量解压 {packages} 个包，每包一个目录"
         message = (
-            f"将{mode} {len(plan.files):,} 个文件"
+            f"将整理 {len(plan.files):,} 个文件"
             f"（{human_size(plan.total_size)}）到：\n"
             f"{plan.destination}\n\n"
             f"分类：{'按文件类型创建子文件夹' if plan.categorized else '全部放入同一层'}\n"
-            f"重复文件：{conflict.label}（{conflict.description}）{note}"
+            f"重复文件：{conflict.label}（{conflict.description}）\n{note}"
         )
         if not messagebox.askokcancel(
             "确认开始整理",
@@ -1508,15 +1547,15 @@ class TidyFilesApp:
         for chip in self.chips.values():
             chip.set_enabled(False)
         self.conflict_combo.configure(state="disabled")
-        self.copy_btn.set_enabled(False)
-        self.move_btn.set_enabled(False)
+        for control in (self.delete_check, self.extract_check, self.tool_combo, self.tool_browse):
+            control.configure(state="disabled")
         self.progress.stop()
         self.progress.configure(
             mode="determinate", maximum=max(1, len(plan.files)), value=0
         )
         self._set_status(
             "busy",
-            f"正在{operation.label}文件…",
+            "正在整理文件…",
             f"0 / {len(plan.files):,}",
         )
 
@@ -1530,7 +1569,7 @@ class TidyFilesApp:
             try:
                 result = self.organizer.execute(
                     plan,
-                    operation=operation,
+                    delete_source=operation is Operation.MOVE,
                     conflict=conflict,
                     progress=progress_callback,
                     cancel_event=cancel_event,
@@ -1551,6 +1590,8 @@ class TidyFilesApp:
         outcome = event.outcome
         label = {
             "copied": "已复制",
+            "extracted": "已解压",
+            "cancelled": "已取消",
             "moved": "已移动",
             "skipped": "已略过",
             "failed": "失败",
@@ -1559,7 +1600,7 @@ class TidyFilesApp:
             f"{event.done:,} / {event.total:,} · {label} "
             f"{middle_ellipsis(outcome.source.name, 34)}"
         )
-        self._set_status("busy", f"正在{operation.label}文件…", detail)
+        self._set_status("busy", "正在整理文件…", detail)
 
     def _on_run_done(self, result: ExecutionResult, total: int) -> None:
         self.busy = False
@@ -1574,6 +1615,8 @@ class TidyFilesApp:
             self.progress.configure(value=total)
 
         parts = []
+        if result.extracted:
+            parts.append(f"已解压 {result.extracted:,} 包")
         if result.copied:
             parts.append(f"已复制 {result.copied:,} 个")
         if result.moved:
@@ -1606,7 +1649,8 @@ class TidyFilesApp:
         if result.report_error:
             lines.extend(["", f"记录保存失败：{result.report_error}"])
         if result.failed:
-            lines.extend(["", "部分文件未能处理，请检查对应文件是否被占用或权限不足。"])
+            failures = [item for item in result.outcomes if item.status == "failed"]
+            lines.extend(["", *(f"{item.source.name} · {item.message}" for item in failures[:4])])
         message = "\n".join(lines)
         if result.cancelled:
             messagebox.showwarning("已取消整理", message, parent=self.root)
@@ -1627,10 +1671,13 @@ class TidyFilesApp:
         messagebox.showerror("整理失败", message, parent=self.root)
 
     def _restore_controls(self) -> None:
+        self.delete_var.set(False)
         self.start_btn.set_text("开始整理  →")
         self.cancel_btn.pack_forget()
-        self.copy_btn.set_enabled(True)
-        self.move_btn.set_enabled(True)
+        self.delete_check.configure(state="normal")
+        self.extract_check.configure(state="normal")
+        self.tool_combo.configure(state="readonly" if self.extract_var.get() else "disabled")
+        self.tool_browse.configure(state="normal" if self.extract_var.get() and find_bsdtar() else "disabled")
         self.source_browse.set_enabled(True)
         self.destination_browse.set_enabled(True)
         self.source_entry.configure(state="normal")
@@ -1698,12 +1745,15 @@ class TidyFilesApp:
         self.detail_label.configure(text=detail)
 
     def _drain_queue(self) -> None:
-        if self._closing:
-            return
         try:
             while True:
                 message = self.worker_queue.get_nowait()
                 kind = message[0]
+                if self._closing:
+                    if kind in ("run_done", "run_error"):
+                        self._finish_close()
+                        return
+                    continue
                 if kind == "scan_done":
                     _, token, result, silent = message
                     self._on_scan_done(token, result, silent)
@@ -1731,7 +1781,7 @@ class TidyFilesApp:
         if self.busy:
             if not messagebox.askokcancel(
                 "正在整理",
-                "文件还在处理中。确定退出吗？当前文件完成后的操作可能会中断。",
+                "确定取消整理并退出吗？临时文件清理完成后窗口将关闭。",
                 parent=self.root,
                 icon="warning",
                 default="cancel",
@@ -1739,13 +1789,18 @@ class TidyFilesApp:
                 return
             if self.cancel_event is not None:
                 self.cancel_event.set()
+            self._closing = True
+            self._set_status("busy", "正在取消整理", "清理临时文件后退出")
+            return
         self._closing = True
+        self._finish_close()
+
+    def _finish_close(self) -> None:
         geometry = self.root.geometry() if self.root.state() == "normal" else ""
         settings = {
             "source": self.source_var.get().strip(),
             "destination": self.destination_var.get().strip(),
             "recursive": self.recursive_var.get(),
-            "operation": self.operation_var.get(),
             "conflict": self.conflict_var.get(),
             "categorized": self.categorize_var.get(),
             "selected_categories": sorted(self._selected_categories()),
