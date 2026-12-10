@@ -52,7 +52,7 @@ class CategoryTests(unittest.TestCase):
 class OrganizerTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
-        self.root = Path(self.tempdir.name)
+        self.root = Path(self.tempdir.name).resolve()
         self.source = self.root / "source"
         self.destination = self.root / "output"
         self.source.mkdir()
