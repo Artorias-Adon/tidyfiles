@@ -151,8 +151,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         selected = _parse_types(args.types)
         organizer = Organizer()
-        scan = organizer.scan(args.source, recursive=not args.no_recursive)
-        destination = args.dest or str(Path(scan.source) / "整理结果")
+        destination = args.dest or Path(args.source).expanduser() / "整理结果"
+        scan = organizer.scan(
+            args.source, recursive=not args.no_recursive, exclude=[destination]
+        )
         plan = organizer.build_plan(
             scan,
             destination,

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
+import errno
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -14,7 +16,7 @@ from tidyfiles.categories import (
     resolve_category,
     selected_categories,
 )
-from tidyfiles.cli import _configure_output
+from tidyfiles.cli import _configure_output, main as cli_main
 from tidyfiles.organizer import (
     ConflictPolicy,
     Operation,
@@ -239,6 +241,124 @@ class ExecuteTests(OrganizerTestCase):
         self.assertEqual(len({item.name for item in targets}), 2)
         self.assertEqual({item.read_bytes() for item in targets}, {b"one", b"two"})
 
+    def test_move_overwrite_replaces_existing_file(self) -> None:
+        source = self.write("photo.jpg", b"new")
+        self.destination.mkdir()
+        target = self.destination / source.name
+        target.write_bytes(b"old")
+        result = self.organizer.execute(
+            self.make_plan(categorized=False),
+            operation="move",
+            conflict="overwrite",
+            save_report=False,
+        )
+        self.assertEqual(result.moved, 1)
+        self.assertFalse(source.exists())
+        self.assertEqual(target.read_bytes(), b"new")
+
+    def test_move_overwrite_across_devices(self) -> None:
+        source = self.write("photo.jpg", b"new")
+        self.destination.mkdir()
+        target = self.destination / source.name
+        target.write_bytes(b"old")
+        replace = os.replace
+
+        def replace_across_devices(src, dst):
+            if src == source:
+                raise OSError(errno.EXDEV, "cross-device move")
+            replace(src, dst)
+
+        def incomplete_copy(src, dst):
+            dst.write_bytes(b"partial")
+            raise OSError(errno.ENOSPC, "disk full")
+
+        plan = self.make_plan(categorized=False)
+        with patch("tidyfiles.organizer.os.replace", side_effect=replace_across_devices):
+            with patch("tidyfiles.organizer.shutil.copy2", side_effect=incomplete_copy):
+                failed = self.organizer.execute(
+                    plan, operation="move", conflict="overwrite", save_report=False
+                )
+            self.assertEqual(failed.failed, 1)
+            self.assertEqual(source.read_bytes(), b"new")
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(list(self.destination.iterdir()), [target])
+
+            retried = self.organizer.execute(
+                plan, operation="move", conflict="overwrite", save_report=False
+            )
+        self.assertEqual(retried.moved, 1)
+        self.assertFalse(source.exists())
+        self.assertEqual(target.read_bytes(), b"new")
+
+    def test_move_overwrite_file_already_in_its_category(self) -> None:
+        self.destination = self.root
+        self.source = self.root / "图片"
+        self.source.mkdir()
+        source = self.write("photo.jpg", b"image")
+        self.write("nested/photo.jpg", b"second")
+        result = self.organizer.execute(
+            self.make_plan(), operation="move", conflict="overwrite", save_report=False
+        )
+        self.assertEqual(result.skipped, 1)
+        self.assertEqual(result.moved, 1)
+        self.assertEqual(source.read_bytes(), b"image")
+        self.assertEqual((self.source / "photo (1).jpg").read_bytes(), b"second")
+
+    def test_nested_destination_protects_pending_source_from_overwrite(self) -> None:
+        self.destination = self.source / "output"
+        incoming = self.write("a/photo.jpg", b"incoming")
+        pending = self.write("output/photo.jpg", b"original")
+        result = self.organizer.execute(
+            self.make_plan(categorized=False),
+            operation="move",
+            conflict="overwrite",
+            save_report=False,
+        )
+        self.assertEqual((result.moved, result.skipped, result.failed), (1, 1, 0))
+        self.assertFalse(incoming.exists())
+        self.assertEqual(pending.read_bytes(), b"original")
+        self.assertEqual((self.destination / "photo (1).jpg").read_bytes(), b"incoming")
+
+    def test_cross_device_cleanup_failure_is_reported_and_target_is_reserved(self) -> None:
+        first = self.write("a/photo.jpg", b"first")
+        second = self.write("b/photo.jpg", b"second")
+        self.destination.mkdir()
+        target = self.destination / first.name
+        target.write_bytes(b"old")
+        replace = os.replace
+        unlink = Path.unlink
+
+        def replace_across_devices(src, dst):
+            if src == first:
+                raise OSError(errno.EXDEV, "cross-device move")
+            return replace(src, dst)
+
+        def deny_first_unlink(path, *args, **kwargs):
+            if path == first:
+                raise PermissionError("locked")
+            return unlink(path, *args, **kwargs)
+
+        with patch("os.replace", side_effect=replace_across_devices), patch.object(
+            Path, "unlink", deny_first_unlink
+        ):
+            result = self.organizer.execute(
+                self.make_plan(categorized=False),
+                operation="move",
+                conflict="overwrite",
+                reports_directory=self.root / "reports",
+            )
+
+        self.assertEqual((result.failed, result.moved), (1, 1))
+        self.assertEqual(first.read_bytes(), b"first")
+        self.assertEqual(target.read_bytes(), b"first")
+        self.assertFalse(second.exists())
+        self.assertEqual((self.destination / "photo (1).jpg").read_bytes(), b"second")
+        record = json.loads(result.report_path.read_text(encoding="utf-8"))["files"][0]
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["target"], str(target))
+        self.assertIn("目标文件已写入", record["message"])
+        self.assertIn("删除源文件失败", record["message"])
+
     def test_flat_mode(self) -> None:
         self.write("a/photo.jpg")
         self.write("b/song.mp3")
@@ -330,6 +450,29 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(tail_ellipsis("abc", 10), "abc")
         self.assertTrue(tail_ellipsis("a" * 100 + "end", 20).endswith("end"))
         self.assertEqual(len(tail_ellipsis("a" * 100, 20)), 20)
+
+
+class CliScanTests(OrganizerTestCase):
+    def test_nested_output_is_excluded_on_repeat_runs(self) -> None:
+        for case in ["default", "custom"]:
+            with self.subTest(case=case):
+                source = self.source / case
+                source.mkdir()
+                (source / "photo.jpg").write_bytes(b"image")
+                output = source / "整理结果"
+                args = ["-s", str(source)]
+                if case == "custom":
+                    output = source / "nested" / "output"
+                    args += ["-d", str(output), "--flat"]
+                with patch(
+                    "tidyfiles.organizer.reports_dir", return_value=self.root / "reports"
+                ), patch("builtins.print"):
+                    self.assertEqual(cli_main(args), 0)
+                    (source / "photo.jpg").unlink()
+                    self.assertEqual(cli_main(args), 0)
+                files = [path for path in output.rglob("*") if path.is_file()]
+                self.assertEqual(len(files), 1)
+                self.assertEqual(files[0].read_bytes(), b"image")
 
 
 class CliEncodingTests(unittest.TestCase):

@@ -7,6 +7,7 @@ top of the same tested functions.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -319,7 +320,8 @@ class Organizer:
 
         started_at = datetime.now().astimezone().isoformat(timespec="seconds")
         outcomes: list[FileOutcome] = []
-        reserved: set[str] = set()
+        # The output may overlap files from an earlier scan, in either direction.
+        reserved = {_path_key(item.entry.source) for item in plan.files}
         cancelled = False
 
         try:
@@ -336,6 +338,7 @@ class Organizer:
             source = item.entry.source
             category = item.entry.category
             fallback_target = item.target_dir / source.name
+            target = fallback_target
             try:
                 item.target_dir.mkdir(parents=True, exist_ok=True)
                 if not source.is_file():
@@ -351,17 +354,28 @@ class Organizer:
                     self._notify(progress, index + 1, total, outcome)
                     continue
 
-                target, resolution = _choose_target(
-                    fallback_target, conflict=conflict, reserved=reserved
-                )
-                if resolution == "skip":
+                if (
+                    conflict is ConflictPolicy.OVERWRITE
+                    and fallback_target.exists()
+                    and source.samefile(fallback_target)
+                ):
+                    target, resolution = fallback_target, "in_place"
+                else:
+                    target, resolution = _choose_target(
+                        fallback_target, conflict=conflict, reserved=reserved
+                    )
+                if resolution in {"skip", "in_place"}:
                     outcome = FileOutcome(
                         source,
                         target,
                         category,
                         item.entry.size,
                         "skipped",
-                        "输出位置已存在同名文件，按设置略过新文件",
+                        (
+                            "文件已在目标位置"
+                            if resolution == "in_place"
+                            else "输出位置已存在同名文件，按设置略过新文件"
+                        ),
                     )
                     outcomes.append(outcome)
                     self._notify(progress, index + 1, total, outcome)
@@ -379,10 +393,12 @@ class Organizer:
                     _atomic_copy(source, target)
                     status = "copied"
                 else:
-                    if resolution == "overwrite" and target.exists():
-                        target.unlink()
-                    shutil.move(str(source), str(target))
-                    status = "moved"
+                    cleanup_error = _move_file(source, target, overwrite=resolution == "overwrite")
+                    if cleanup_error is None:
+                        status = "moved"
+                    else:
+                        status = "failed"
+                        message = f"目标文件已写入，但删除源文件失败：{_friendly_error(cleanup_error)}"
 
                 reserved.add(_path_key(target))
                 outcome = FileOutcome(
@@ -396,7 +412,7 @@ class Organizer:
             except (OSError, shutil.Error) as error:
                 outcome = FileOutcome(
                     source,
-                    fallback_target,
+                    target,
                     category,
                     item.entry.size,
                     "failed",
@@ -554,7 +570,7 @@ def _split_name(name: str) -> tuple[str, str]:
 
 
 def _path_key(path: Path) -> str:
-    return os.path.normcase(os.path.abspath(path))
+    return os.path.normcase(os.path.join(os.path.realpath(path.parent), path.name))
 
 
 def _atomic_copy(source: Path, target: Path) -> None:
@@ -570,6 +586,22 @@ def _atomic_copy(source: Path, target: Path) -> None:
                 partial.unlink()
         except OSError:
             pass
+
+
+def _move_file(source: Path, target: Path, *, overwrite: bool) -> OSError | None:
+    """Move atomically or stage a cross-device copy. Return any cleanup failure."""
+    try:
+        rename = os.replace if overwrite else os.rename
+        rename(source, target)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        _atomic_copy(source, target)
+        try:
+            source.unlink()
+        except OSError as cleanup_error:
+            return cleanup_error
+    return None
 
 
 def _friendly_error(error: BaseException) -> str:
