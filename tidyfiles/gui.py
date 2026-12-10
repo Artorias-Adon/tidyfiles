@@ -17,7 +17,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
 from .archives import TOOL_LABELS, find_7zip, find_bsdtar
-from .categories import CATEGORIES
+from .categories import CATEGORIES, CATEGORY_BY_FOLDER
 from .organizer import (
     ConflictPolicy,
     ExecutionResult,
@@ -93,12 +93,15 @@ class TidyFilesApp:
 
         self.scan_result: ScanResult | None = None
         self.scan_token = 0
+        self._scan_cancel: threading.Event | None = None
         self.scanning = False
         self._scan_started = 0.0
         self._last_scanned_source = ""
         self._scan_exclusion: Path | None = None
         self._rescan_timer: str | None = None
         self._category_sizes: dict[str, int] = {}
+        self._category_counts: dict[str, int] = {}
+        self._archive_counts: dict[str, int] = {}
         self._preview_row_count = 0
 
         self.busy = False
@@ -1064,7 +1067,9 @@ class TidyFilesApp:
             self.tool_combo.configure(values=choices)
         self.tool_combo.configure(state="readonly" if enabled else "disabled")
         self.tool_browse.configure(state="normal" if enabled and find_bsdtar() else "disabled")
-        self._refresh_preview()
+        if self._source_path() is not None:
+            self._start_scan(force=True)
+        self._toggle_categorize()
 
     def _choose_7zip(self) -> None:
         path = filedialog.askopenfilename(title="选择 7-Zip 命令行程序（7z 或 7zz）", parent=self.root)
@@ -1104,11 +1109,9 @@ class TidyFilesApp:
         scroll.pack(side="right", fill="y")
         text.configure(yscrollcommand=scroll.set)
         text.pack(fill="both", expand=True)
-        text.insert("end", "预计输出目录（同名按所选策略处理）\n\n")
-        for item in plan.files:
-            if item.archive:
-                detail = item.archive.error or f"{item.archive.backend} → {item.target}"
-                text.insert("end", f"{item.entry.relative}\n  {detail}\n\n")
+        text.insert("end", "预计目标（执行时复查同名文件）\n\n")
+        for line in plan.preview(ConflictPolicy(self.conflict_var.get())):
+            text.insert("end", line + "\n")
         text.configure(state="disabled")
 
     def _on_conflict_changed(self, _event=None) -> None:
@@ -1121,14 +1124,16 @@ class TidyFilesApp:
             self.categorize_var.set(not self.categorize_var.get())
             self.categorize_toggle.refresh()
             return
-        enabled = self.categorize_var.get()
-        counts = self.scan_result.counts() if self.scan_result else {}
+        enabled = self.categorize_var.get() or self.extract_var.get()
+        counts = self._category_counts if self.scan_result else {}
         for key, chip in self.chips.items():
             chip.set_enabled(enabled and counts.get(key, 0) > 0)
         state = "normal" if enabled else "disabled"
         self.all_types_btn.configure(state=state)
         self.clear_types_btn.configure(state=state)
-        if enabled:
+        if self.extract_var.get():
+            self.category_hint.configure(text="按包内文件和普通文件统计；勾选要提取的类型")
+        elif enabled:
             self.category_hint.configure(
                 text="勾选要提取的类型；未勾选的类型会被忽略"
             )
@@ -1144,12 +1149,10 @@ class TidyFilesApp:
         self._update_start_state()
 
     def _set_all_categories(self, value: bool) -> None:
-        if self.busy or not self.categorize_var.get():
+        if self.busy or not (self.categorize_var.get() or self.extract_var.get()):
             return
-        counts = self.scan_result.counts() if self.scan_result else {}
-        for key, variable in self.category_vars.items():
-            if counts.get(key, 0) > 0:
-                variable.set(value)
+        for variable in self.category_vars.values():
+            variable.set(value)
         for chip in self.chips.values():
             chip.refresh()
         self._on_category_changed()
@@ -1199,23 +1202,28 @@ class TidyFilesApp:
 
         self.scan_token += 1
         token = self.scan_token
+        if self._scan_cancel is not None:
+            self._scan_cancel.set()
+        self._scan_cancel = cancel = threading.Event()
         self.scanning = True
         self.scan_result = None
         self._last_scanned_source = ""
         self._category_sizes = {}
         self._scan_started = time.perf_counter()
-        self.scan_token = token
         self._scanning_ui()
         self._scan_exclusion = self._nested_output()
         exclude = [self._scan_exclusion] if self._scan_exclusion else []
         recursive = self.recursive_var.get()
+        extract = self.extract_var.get()
+        tool = next(key for key, label in TOOL_LABELS.items() if label == self.tool_label.get())
+        seven_zip = self.seven_zip
 
         def work() -> None:
             try:
                 result = self.organizer.scan(
                     source,
                     recursive=recursive,
-                    exclude=exclude,
+                    exclude=exclude, extract=extract, archive_tool=tool, seven_zip=seven_zip, cancel_event=cancel,
                 )
             except OrganizerError as error:
                 self.worker_queue.put(("scan_error", token, str(error), silent))
@@ -1256,14 +1264,19 @@ class TidyFilesApp:
         self.scan_result = result
         self._last_scanned_source = str(result.source)
         self._category_sizes = {}
-        for entry in result.files:
+        self._archive_counts = {}
+        for action in result.archives.values():
+            for member in action.members:
+                key = member.category.key
+                self._archive_counts[key] = self._archive_counts.get(key, 0) + 1
+        for entry in result.contents():
             self._category_sizes[entry.category.key] = (
                 self._category_sizes.get(entry.category.key, 0) + entry.size
             )
-        counts = result.counts()
+        self._category_counts = counts = result.counts()
         for key, chip in self.chips.items():
             chip.set_count(counts[key])
-            chip.set_enabled(self.categorize_var.get() and counts[key] > 0)
+            chip.set_enabled((self.categorize_var.get() or self.extract_var.get()) and counts[key] > 0)
         self._update_destination_hint()
         self._refresh_preview()
         self._update_start_state()
@@ -1280,7 +1293,7 @@ class TidyFilesApp:
             )
             return
         detail = (
-            f"{len(result.files)} 个文件 · {human_size(result.total_size)} · "
+            f"{sum(counts.values())} 个文件 · {human_size(sum(self._category_sizes.values()))} · "
             f"{elapsed:.1f} 秒"
         )
         if result.issues:
@@ -1335,36 +1348,30 @@ class TidyFilesApp:
             return
 
         files = self.scan_result.files
-        if self.categorize_var.get():
-            rows = []
-            for category in CATEGORIES:
-                count = sum(
-                    1 for entry in files if entry.category.key == category.key
-                )
-                if not count or not self.category_vars[category.key].get():
-                    continue
-                rows.append(
-                    (
-                        category.folder,
-                        count,
-                        self._category_sizes.get(category.key, 0),
-                    )
-                )
+        counts = self._category_counts
+        if self.categorize_var.get() or self.extract_var.get():
+            rows = [(category.folder, counts[category.key], self._category_sizes[category.key])
+                    for category in CATEGORIES
+                    if counts[category.key] and self.category_vars[category.key].get()]
             total_count = sum(row[1] for row in rows)
             total_size = sum(row[2] for row in rows)
         else:
             total_count = len(files)
             total_size = self.scan_result.total_size
             rows = [("全部文件", total_count, total_size)] if files else []
-
-        distinct_types = len({entry.category.key for entry in files})
+        distinct_types = len(rows) if self.categorize_var.get() or self.extract_var.get() else sum(
+            value > 0 for value in counts.values()
+        )
         self.total_label.configure(text=f"{total_count:,}")
         self.total_caption.configure(text="个文件待整理")
         self.size_stat.configure(text=human_size(total_size))
         self.type_stat.configure(text=f"{distinct_types} 种")
 
-        if self.extract_var.get() and destination and destination != self.scan_result.source:
-            packages = [item.archive for item in self._build_plan(destination).files if item.archive]
+        extracting = self.extract_var.get()
+        self.tree.heading("count", text="总数/包内" if extracting else "数量")
+        self.tree.column("count", width=78 if extracting else 54)
+        if extracting and destination and destination != self.scan_result.source:
+            packages = list(self.scan_result.archives.values())
             if packages:
                 unavailable = sum(bool(package.error) for package in packages)
                 caption = f"解压清单 · {len(packages)} 包"
@@ -1374,10 +1381,13 @@ class TidyFilesApp:
                 self.archive_details.pack(side="right", padx=5)
         for index, (name, count, size) in enumerate(rows):
             tag = "even" if index % 2 == 0 else "odd"
+            quantity = f"{count:,}"
+            if extracting:
+                quantity += f" / {self._archive_counts.get(CATEGORY_BY_FOLDER[name].key, 0):,}"
             self.tree.insert(
                 "",
                 "end",
-                values=(name, f"{count:,}", human_size(size)),
+                values=(name, quantity, human_size(size)),
                 tags=(tag,),
             )
         self._preview_row_count = len(rows)
@@ -1385,9 +1395,9 @@ class TidyFilesApp:
 
         if total_count == 0:
             if files:
-                if self.categorize_var.get():
+                if self.categorize_var.get() or self.extract_var.get():
                     self._show_empty(
-                        "尚未选择文件类型",
+                        "没有匹配的文件",
                         "在左侧勾选至少一种类型，或打开「全选」",
                     )
                 else:
@@ -1437,10 +1447,10 @@ class TidyFilesApp:
         if self.busy or self.scanning or self.scan_result is None:
             self.start_btn.set_enabled(False)
             return
-        if self.categorize_var.get():
+        if self.categorize_var.get() or self.extract_var.get():
             ready = any(
                 self.category_vars[key].get() and count > 0
-                for key, count in self.scan_result.counts().items()
+                for key, count in self._category_counts.items()
             )
         else:
             ready = bool(self.scan_result.files)
@@ -1500,9 +1510,9 @@ class TidyFilesApp:
         note = "成功写入后删除原件" if self.delete_var.get() else "保留原件"
         packages = sum(item.archive is not None for item in plan.files)
         if packages:
-            note += f"。批量解压 {packages} 个包，每包一个目录"
+            note += f"。扫描到 {packages} 个包，部分提取时保留原包"
         message = (
-            f"将整理 {len(plan.files):,} 个文件"
+            f"将整理 {sum(plan.counts().values()):,} 个文件"
             f"（{human_size(plan.total_size)}）到：\n"
             f"{plan.destination}\n\n"
             f"分类：{'按文件类型创建子文件夹' if plan.categorized else '全部放入同一层'}\n"
@@ -1648,6 +1658,9 @@ class TidyFilesApp:
             lines.extend(["", f"整理记录：\n{result.report_path}"])
         if result.report_error:
             lines.extend(["", f"记录保存失败：{result.report_error}"])
+        retained = [item for item in result.outcomes if "保留原包" in item.message and item.status != "failed"]
+        if retained:
+            lines.extend(["", f"保留原包 {len(retained)} 个", *(f"{item.source.name} · {item.message}" for item in retained[:4])])
         if result.failed:
             failures = [item for item in result.outcomes if item.status == "failed"]
             lines.extend(["", *(f"{item.source.name} · {item.message}" for item in failures[:4])])
@@ -1685,13 +1698,13 @@ class TidyFilesApp:
         self.recursive_check.configure(state="normal")
         self.rescan_btn.configure(state="normal")
         self.conflict_combo.configure(state="readonly")
-        filter_state = "normal" if self.categorize_var.get() else "disabled"
+        filter_state = "normal" if self.categorize_var.get() or self.extract_var.get() else "disabled"
         self.all_types_btn.configure(state=filter_state)
         self.clear_types_btn.configure(state=filter_state)
         self.categorize_toggle.refresh()
-        counts = self.scan_result.counts() if self.scan_result else {}
+        counts = self._category_counts if self.scan_result else {}
         for key, chip in self.chips.items():
-            chip.set_enabled(self.categorize_var.get() and counts.get(key, 0) > 0)
+            chip.set_enabled((self.categorize_var.get() or self.extract_var.get()) and counts.get(key, 0) > 0)
         self._update_start_state()
 
     def _cancel_run(self) -> None:

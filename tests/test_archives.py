@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -12,7 +14,7 @@ from unittest.mock import patch
 import zipfile
 
 from tidyfiles import archives, cli
-from tidyfiles.organizer import Organizer
+from tidyfiles.organizer import ConflictPolicy, Organizer
 
 
 # Small, self-created archives, each holding demo.txt with the bytes b"hello".
@@ -77,9 +79,10 @@ class ArchiveTransferTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
         result = self.engine.execute(plan, save_report=False)
         self.assertEqual(result.extracted, 5, result.outcomes)
-        self.assertEqual((self.out / "demo/sub/说明.txt").read_bytes(), b"example")
-        for folder in ["plain", "gz", "bz", "xz"]:
-            self.assertEqual((self.out / folder / "nested/example.txt").read_bytes(), b"tar")
+        self.assertEqual((self.out / "说明.txt").read_bytes(), b"example")
+        for number in range(4):
+            name = "example.txt" if not number else f"example ({number}).txt"
+            self.assertEqual((self.out / name).read_bytes(), b"tar")
         self.assertEqual(len(self.plan().files), 5)
         self.assertTrue(all(item.source.exists() for item in result.outcomes))
 
@@ -91,18 +94,133 @@ class ArchiveTransferTests(unittest.TestCase):
             self.assertEqual(cli.main(args + ["--extract", "--delete-source", "--dry-run"]), 0)
             self.assertFalse(self.out.exists())
             self.assertTrue(source.exists())
-            self.assertIn("ZIP →", output.getvalue())
+            self.assertIn("demo.zip · ZIP", output.getvalue())
             self.assertEqual(cli.main(args + ["--move"]), 0)
             self.assertEqual((self.out / "demo.zip").read_bytes(), source.read_bytes())
             self.assertEqual(cli.main(args + ["--extract", "--archive-tool", "builtin", "--delete-source"]), 0)
             self.assertFalse(source.exists())
-            self.assertTrue((self.out / "demo/sub/说明.txt").is_file())
+            self.assertTrue((self.out / "说明.txt").is_file())
 
     def test_old_api_move_alone_keeps_regular_file(self):
         source = self.src / "a.txt"
         source.write_text("hello")
         self.engine.execute(self.plan(), operation="move", save_report=False)
         self.assertTrue(source.exists())
+
+    def test_selected_types_merge_across_packages_and_ordinary_files(self):
+        self.zip("A.zip", "a/p.jpg")
+        with zipfile.ZipFile(self.src / "B.zip", "w") as archive:
+            archive.writestr("b/q.PNG", b"q")
+            archive.writestr("c/p.jpg", b"second")
+            archive.writestr("notes.txt", b"ignore")
+        plain = self.src / "0/p.jpg"
+        plain.parent.mkdir()
+        plain.write_bytes(b"plain")
+        scan = self.engine.scan(self.src, extract=True)
+        self.assertEqual(scan.counts()["images"], 4)
+        self.assertEqual(scan.counts()["archives"], 0)
+        self.assertEqual(scan.counts()["documents"], 1)
+        with patch.object(archives, "_read_builtin", side_effect=AssertionError("reopened on selection")):
+            plan = self.engine.build_plan(scan, self.out, extract=True, selected_categories=["images"])
+        preview = "\n".join(plan.preview(ConflictPolicy.RENAME))
+        for name in ["p.jpg", "p (1).jpg", "p (2).jpg", "q.PNG"]:
+            self.assertIn(str(self.out / "图片" / name), preview)
+        self.assertFalse(self.out.exists())
+        result = self.engine.execute(plan, delete_source=True, save_report=False)
+        self.assertEqual(result.failed, 0, result.outcomes)
+        self.assertEqual((self.out / "图片/p.jpg").read_bytes(), b"plain")
+        self.assertEqual((self.out / "图片/p (1).jpg").read_bytes(), b"example")
+        self.assertEqual((self.out / "图片/p (2).jpg").read_bytes(), b"second")
+        self.assertEqual((self.out / "图片/q.PNG").read_bytes(), b"q")
+        self.assertFalse((self.out / "文档").exists())
+        self.assertFalse((self.src / "A.zip").exists() or plain.exists())
+        self.assertTrue((self.src / "B.zip").exists())
+        self.assertIn("未选 1", result.outcomes[-1].message)
+
+    def test_flat_cli_multiselect_and_no_match(self):
+        self.zip("zero.zip", "only/sound.mp3")
+        with zipfile.ZipFile(self.src / "mix.zip", "w") as archive:
+            for name in ("inside/a.png", "one/two/doc.txt", "song.mp3"):
+                archive.writestr(name, b"data")
+        args = ["-s", str(self.src), "-d", str(self.out), "--flat", "--types", "images,文档",
+                "--extract", "--delete-source"]
+        with patch("tidyfiles.organizer.reports_dir", return_value=self.base / "reports"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(args + ["--dry-run"]), 0)
+            self.assertFalse(self.out.exists())
+            self.assertIn(str(self.out / "a.png"), output.getvalue())
+            self.assertEqual(cli.main(args), 0)
+            self.assertIn("没有匹配的成员", output.getvalue())
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"a.png", "doc.txt"})
+        self.assertTrue(all((self.src / name).exists() for name in ("mix.zip", "zero.zip")))
+
+    def test_member_skip_retains_package_and_overwrite_uses_shared_batch_rule(self):
+        self.zip("A.zip", "nested/p.jpg")
+        with zipfile.ZipFile(self.src / "A.zip", "a") as archive:
+            archive.writestr("doc.txt", b"doc")
+        self.zip("B.zip", "p.jpg")
+        target = self.out / "图片/p.jpg"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"old")
+        plan = self.engine.build_plan(self.engine.scan(self.src, exclude=[self.out]), self.out, extract=True,
+                                      selected_categories=["images", "documents"])
+        result = self.engine.execute(plan, conflict="skip", delete_source=True, save_report=False)
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertEqual((self.out / "文档/doc.txt").read_bytes(), b"doc")
+        self.assertTrue(all((self.src / name).exists() for name in ("A.zip", "B.zip")))
+        self.assertTrue(all("同名略过 1" in item.message for item in result.outcomes))
+        result = self.engine.execute(plan, conflict="overwrite", delete_source=True, save_report=False)
+        self.assertEqual((result.failed, result.extracted), (0, 2))
+        self.assertEqual(target.read_bytes(), b"example")
+        self.assertEqual((self.out / "图片/p (1).jpg").read_bytes(), b"example")
+        self.assertFalse(any((self.src / name).exists() for name in ("A.zip", "B.zip")))
+
+    def test_new_unselected_member_after_preview_preserves_package(self):
+        source = self.zip()
+        plan = self.plan()
+        with zipfile.ZipFile(source, "a") as archive:
+            archive.writestr("added.jpg", b"new")
+        result = self.engine.execute(plan, delete_source=True, save_report=False)
+        self.assertEqual(result.failed, 1)
+        self.assertTrue(source.exists())
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_tar_selection_and_empty_directory_preserve_source(self):
+        source = self.src / "media.tar.gz"
+        with tarfile.open(source, "w:gz") as archive:
+            empty = tarfile.TarInfo("empty")
+            empty.type = tarfile.DIRTYPE
+            archive.addfile(empty)
+            for name in ("album/p.jpg", "docs/a.pdf"):
+                member = tarfile.TarInfo(name)
+                member.size = 3
+                archive.addfile(member, io.BytesIO(b"tar"))
+        scan = self.engine.scan(self.src, extract=True)
+        plan = self.engine.build_plan(scan, self.out, extract=True, selected_categories=["images"])
+        result = self.engine.execute(plan, delete_source=True, save_report=False)
+        self.assertEqual((self.out / "图片/p.jpg").read_bytes(), b"tar")
+        self.assertFalse((self.out / "文档").exists())
+        self.assertTrue(source.exists())
+        self.assertIn("未选 1", result.outcomes[0].message)
+        plan = self.engine.build_plan(scan, self.out, extract=True)
+        result = self.engine.execute(plan, delete_source=True, save_report=False)
+        self.assertTrue(source.exists())
+        self.assertIn("空目录 1", result.outcomes[0].message)
+
+    def test_partial_write_failure_reports_published_members_and_retains_original(self):
+        source = self.zip("a.zip", "album/photo.jpg")
+        with zipfile.ZipFile(source, "a") as archive:
+            archive.writestr("notes.txt", b"document")
+        self.out.mkdir()
+        (self.out / "文档").write_bytes(b"occupied")
+        plan = self.engine.build_plan(self.engine.scan(self.src, exclude=[self.out]), self.out, extract=True)
+        result = self.engine.execute(plan, delete_source=True, reports_directory=self.base / "reports")
+        self.assertEqual(result.failed, 1)
+        self.assertTrue(source.exists())
+        self.assertEqual((self.out / "图片/photo.jpg").read_bytes(), b"example")
+        items = json.loads(result.report_path.read_text(encoding="utf-8"))["files"][0]["members"]
+        self.assertEqual([item["status"] for item in items], ["extracted", "failed"])
+        self.assertEqual(Path(items[0]["target"]), self.out / "图片/photo.jpg")
 
     def test_damaged_and_unsupported_archives_keep_sources_then_continue(self):
         bad = self.src / "a.zip"
@@ -114,7 +232,7 @@ class ArchiveTransferTests(unittest.TestCase):
         self.assertEqual((result.extracted, result.failed), (1, 2))
         self.assertTrue(bad.exists() and iso.exists())
         self.assertFalse(good.exists())
-        self.assertEqual(list(self.out.iterdir()), [self.out / "z"])
+        self.assertEqual(list(self.out.iterdir()), [self.out / "说明.txt"])
 
     def test_untrusted_members_abort_whole_package(self):
         for i, member in enumerate(["../outside", r"..\outside", "/outside", "C:/outside",
@@ -147,7 +265,7 @@ class ArchiveTransferTests(unittest.TestCase):
 
     def test_archive_conflicts_preserve_previous_folder(self):
         source = self.zip("release.1.zip")
-        existing = self.out / "release.1"
+        existing = self.out / "说明.txt"
         existing.mkdir(parents=True)
         (existing / "keep").touch()
         self.assertEqual(self.execute(conflict="skip", delete_source=True).skipped, 1)
@@ -155,7 +273,7 @@ class ArchiveTransferTests(unittest.TestCase):
         self.assertEqual(self.execute(conflict="overwrite", delete_source=True).extracted, 1)
         self.assertFalse(source.exists())
         self.assertTrue((existing / "keep").exists())
-        self.assertTrue((self.out / "release.1 (1)/sub/说明.txt").exists())
+        self.assertTrue((self.out / "说明 (1).txt").exists())
 
     def test_cancel_while_unpacking_preserves_archive_and_discards_stage(self):
         source = self.zip()
@@ -184,29 +302,29 @@ class ArchiveTransferTests(unittest.TestCase):
             result = self.execute(delete_source=True)
         self.assertEqual(result.failed, 1)
         self.assertEqual(source.read_bytes(), b"replacement")
-        self.assertTrue((self.out / "demo/sub/说明.txt").exists())
+        self.assertTrue((self.out / "说明.txt").exists())
 
     def test_cancel_after_publication_keeps_source(self):
         source = self.zip()
         event = threading.Event()
-        original = archives.extract_archive
+        from tidyfiles.organizer import _atomic_copy
 
-        def publish_then_cancel(*args):
-            original(*args)
+        def publish_then_cancel(*args, **kwargs):
+            _atomic_copy(*args, **kwargs)
             event.set()
 
-        with patch("tidyfiles.organizer.extract_archive", side_effect=publish_then_cancel):
+        with patch("tidyfiles.organizer._atomic_copy", side_effect=publish_then_cancel):
             result = self.execute(delete_source=True, cancel_event=event)
         self.assertTrue(result.cancelled)
         self.assertTrue(source.exists())
-        self.assertEqual((self.out / "demo/sub/说明.txt").read_bytes(), b"example")
+        self.assertEqual((self.out / "说明.txt").read_bytes(), b"example")
 
     def test_archive_output_category_link_is_rejected(self):
         source = self.zip()
         self.out.mkdir()
         elsewhere = self.base / "elsewhere"
         elsewhere.mkdir()
-        link = self.out / "压缩包"
+        link = self.out / "文档"
         if os.name == "nt":
             # Junctions work on Windows runners without symlink privileges.
             import _winapi
@@ -244,6 +362,25 @@ class ArchiveTransferTests(unittest.TestCase):
         self.assertEqual(result.failed, 1)
         self.assertTrue(bad.exists())
         self.assertFalse((self.out / "bad").exists())
-        for ext in SAMPLES:
-            self.assertEqual((self.out / ext / "demo.txt").read_bytes(), b"hello")
+        for name in ("demo.txt", "demo (1).txt", "demo (2).txt"):
+            self.assertEqual((self.out / name).read_bytes(), b"hello")
         self.assertEqual(len(self.plan().files), 1)
+
+    @unittest.skipUnless(archives.find_bsdtar() and "7z" in archives.find_7zip()[1],
+                         "bsdtar and 7-Zip required")
+    def test_external_tool_filters_members_in_mixed_archive(self):
+        inputs = self.base / "payload"
+        (inputs / "nested").mkdir(parents=True)
+        (inputs / "nested/p.jpg").write_bytes(b"image")
+        (inputs / "doc.txt").write_bytes(b"document")
+        src = self.src / "mixed.7z"
+        subprocess.run([archives.find_7zip()[0], "a", str(src), "nested", "doc.txt"], cwd=inputs,
+                       capture_output=True, check=True)
+        plan = self.engine.build_plan(self.engine.scan(self.src), self.out, extract=True,
+                                      archive_tool="bsdtar", selected_categories=["images"])
+        self.assertEqual(plan.counts()["images"], 1)
+        result = self.engine.execute(plan, delete_source=True, save_report=False)
+        self.assertEqual(result.extracted, 1, result.outcomes)
+        self.assertEqual((self.out / "图片/p.jpg").read_bytes(), b"image")
+        self.assertFalse((self.out / "文档").exists())
+        self.assertTrue(src.exists())

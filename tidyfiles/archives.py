@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Plan archive transfers and publish each completed tree as a single directory."""
+"""Inspect archives and stage selected regular files for publication."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ import tarfile
 import tempfile
 import threading
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
+
+from .categories import Category, category_for
 
 
 TOOL_LABELS = {"auto": "自动选择", "builtin": "仅内置", "bsdtar": "bsdtar + 7-Zip"}
@@ -54,11 +56,19 @@ def find_bsdtar() -> str | None:
 
 
 @dataclass(frozen=True, slots=True)
+class Member:
+    path: Path
+    size: int
+    category: Category
+
+
+@dataclass(frozen=True, slots=True)
 class ArchiveAction:
-    folder: str
     backend: str
     error: str = ""
     verifier: str = ""
+    members: tuple[Member, ...] = ()
+    empty_dirs: int = 0
 
 
 @lru_cache(maxsize=8)
@@ -85,22 +95,19 @@ def find_7zip(custom: str = "") -> tuple[str, frozenset[str]]:
 def plan_archive(source: Path, tool: str, verifier: str = "") -> ArchiveAction:
     name = source.name.lower()
     suffix = next((ext for ext in (*_TAR, ".zip", ".7z", ".rar") if name.endswith(ext)), "")
-    folder = source.name[:-len(suffix)] if suffix else source.stem
-    if not folder or folder.endswith((" ", ".")) or PureWindowsPath(folder).is_reserved():
-        folder = source.name + ".files"
     if not suffix:
-        return ArchiveAction(folder, "", f"不支持解压 {source.suffix} 格式")
+        return ArchiveAction("", f"不支持解压 {source.suffix} 格式")
     if suffix in _TAR or suffix == ".zip":
         if tool != "bsdtar":
-            return ArchiveAction(folder, "ZIP" if suffix == ".zip" else "TAR")
-        return ArchiveAction(folder, "", "请选择内置工具或自动选择")
+            return ArchiveAction("ZIP" if suffix == ".zip" else "TAR")
+        return ArchiveAction("", "请选择内置工具或自动选择")
     if tool == "builtin":
-        return ArchiveAction(folder, "", f"{suffix} 需要 bsdtar")
+        return ArchiveAction("", f"{suffix} 需要 bsdtar")
     if not find_bsdtar():
-        return ArchiveAction(folder, "", f"{suffix} 需要 bsdtar，本机未找到该工具")
+        return ArchiveAction("", f"{suffix} 需要 bsdtar，本机未找到该工具")
     verifier, formats = find_7zip(verifier)
     if not verifier:
-        return ArchiveAction(folder, "", "需要 7-Zip 校验原包，请选择 7z 或 7zz 程序")
+        return ArchiveAction("", "需要 7-Zip 校验原包，请选择 7z 或 7zz 程序")
     fmt = suffix[1:]
     if fmt == "rar":
         try:
@@ -108,10 +115,10 @@ def plan_archive(source: Path, tool: str, verifier: str = "") -> ArchiveAction:
                 if archive.read(8) == b"Rar!\x1a\x07\x01\0":
                     fmt = "rar5"
         except OSError as error:
-            return ArchiveAction(folder, "", str(error))
+            return ArchiveAction("", str(error))
     if fmt not in formats:
-        return ArchiveAction(folder, "", f"所选 7-Zip 缺少 {fmt.upper()} 解码器")
-    return ArchiveAction(folder, "bsdtar + 7-Zip", verifier=verifier)
+        return ArchiveAction("", f"所选 7-Zip 缺少 {fmt.upper()} 解码器")
+    return ArchiveAction("bsdtar + 7-Zip", verifier=verifier)
 
 
 def _member_path(root: Path, name: str, directory: bool) -> Path:
@@ -141,44 +148,125 @@ def _write_file(stream, target: Path, size: int, event: threading.Event | None) 
             raise ArchiveError("包内文件长度不符")
 
 
-def _unzip(source: Path, root: Path, event: threading.Event | None) -> None:
-    with zipfile.ZipFile(source) as archive:
-        for info in archive.infolist():
-            check_cancel(event)
-            directory = info.is_dir()
-            kind = stat.S_IFMT(info.external_attr >> 16)
-            if (kind not in {0, stat.S_IFDIR if directory else stat.S_IFREG}
-                    or info.external_attr & 0x400 or directory and info.file_size):
-                raise ArchiveError(f"包内含链接或特殊文件：{info.filename}")
-            target = _member_path(root, info.orig_filename, directory)
-            with archive.open(info) as stream:
-                if directory:
-                    target.mkdir(parents=True, exist_ok=True)
-                else:
-                    _write_file(stream, target, info.file_size, event)
+class _Inventory:
+    def __init__(self):
+        self.files: dict[Path, int] = {}
+        self.directories: set[Path] = set()
+        self.parents: set[Path] = set()
+
+    def add(self, name: str, size: int, directory: bool) -> Path:
+        path = _member_path(Path(), name, directory)
+        if size < 0 or directory and size:
+            raise ArchiveError(f"包内成员大小无效：{name}")
+        if path in self.files or (not directory and path in self.directories):
+            raise ArchiveError(f"包内路径重复或冲突：{name}")
+        for parent in path.parents:
+            if parent in self.files:
+                raise ArchiveError(f"包内文件与目录冲突：{name}")
+            self.directories.add(parent)
+            self.parents.add(parent)
+        if directory:
+            self.directories.add(path)
+        else:
+            self.files[path] = size
+        return path
+
+    def manifest(self) -> tuple[tuple[Member, ...], int]:
+        files = tuple(Member(path, size, category_for(path)) for path, size in self.files.items())
+        return files, len(self.directories - self.parents - {Path()})
 
 
-def _untar(source: Path, root: Path, event: threading.Event | None) -> None:
-    with tarfile.open(source, "r:*") as archive:
-        for info in archive:
-            check_cancel(event)
-            target = _member_path(root, info.name, info.isdir())
-            if info.isdir() and info.size == 0:
-                target.mkdir(parents=True, exist_ok=True)
-            elif info.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
-                with archive.extractfile(info) as stream:
-                    _write_file(stream, target, info.size, event)
-            else:
-                raise ArchiveError(f"包内含链接或特殊文件：{info.name}")
-        # tarfile stops at the first bad/zero header and may never read a
-        # compressed stream's checksum. Verify the terminator and drain padding.
-        archive.fileobj.seek(archive.offset)
-        if archive.fileobj.read(1024) != bytes(1024):
-            raise ArchiveError("TAR 结束标记缺失或包已损坏")
-        while block := archive.fileobj.read(_CHUNK):
-            check_cancel(event)
-            if block.strip(b"\0"):
-                raise ArchiveError("TAR 结束标记后还有数据")
+def _read_builtin(source, backend, stage=None, selected=(), event=None):
+    inventory = _Inventory()
+    if backend == "ZIP":
+        with zipfile.ZipFile(source) as archive:
+            for info in archive.infolist():
+                check_cancel(event)
+                directory = info.is_dir()
+                kind = stat.S_IFMT(info.external_attr >> 16)
+                if (kind not in {0, stat.S_IFDIR if directory else stat.S_IFREG}
+                        or info.external_attr & 0x400 or directory and info.file_size):
+                    raise ArchiveError(f"包内含链接或特殊文件：{info.filename}")
+                path = inventory.add(info.orig_filename, info.file_size, directory)
+                if not directory and path in selected:
+                    with archive.open(info) as stream:
+                        _write_file(stream, stage / path, info.file_size, event)
+    else:
+        with tarfile.open(source, "r:*") as archive:
+            _read_tar_entries(archive, inventory, stage, selected, event)
+            archive.fileobj.seek(archive.offset)
+            if archive.fileobj.read(1024) != bytes(1024):
+                raise ArchiveError("TAR 结束标记缺失或包已损坏")
+            while block := archive.fileobj.read(_CHUNK):
+                check_cancel(event)
+                if block.strip(b"\0"):
+                    raise ArchiveError("TAR 结束标记后还有数据")
+    return inventory.manifest()
+
+
+def _read_tar_entries(archive, inventory, stage, selected, event):
+    for info in archive:
+        check_cancel(event)
+        if not (info.isdir() and info.size == 0 or info.type in (tarfile.REGTYPE, tarfile.AREGTYPE)):
+            raise ArchiveError(f"包内含链接或特殊文件：{info.name}")
+        path = inventory.add(info.name, info.size, info.isdir())
+        if not info.isdir() and path in selected:
+            with archive.extractfile(info) as stream:
+                _write_file(stream, stage / path, info.size, event)
+
+
+def _list_external(source: Path, verifier: str, event: threading.Event | None):
+    command = [verifier, "l", "-slt", "-ba", "-sccUTF-8", "--", str(source)]
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, creationflags=_HIDDEN) as process:
+        try:
+            while True:
+                check_cancel(event)
+                try:
+                    data, errors = process.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+    if process.returncode or errors.strip():
+        raise ArchiveError("7-Zip 无法读取清单，压缩包可能损坏或加密")
+    inventory = _Inventory()
+    listing = data.decode("utf-8-sig").replace("\r\r\n", "\n").replace("\r\n", "\n")
+    for record in listing.strip("\n").split("\n\n"):
+        if not record:
+            continue
+        fields = {}
+        for line in record.split("\n"):
+            key, separator, value = line.partition(" = ")
+            if not separator or key in fields:
+                raise ArchiveError("7-Zip 清单含无法识别的成员名称或字段")
+            fields[key] = value
+        attributes = fields.get("Attributes", "")
+        modes = [part[0] for part in attributes.split() if len(part) >= 10]
+        directory = fields.get("Folder") == "+" or attributes.startswith("D") or "d" in modes
+        if any(fields.get(key) for key in ("Symbolic Link", "Hard Link", "Copy Link")) or "l" in modes:
+            raise ArchiveError("包内含链接")
+        inventory.add(fields["Path"], int(fields["Size"]), directory)
+    return inventory.manifest()
+
+
+def inspect_archive(source: Path, tool: str, verifier: str = "", event=None) -> ArchiveAction:
+    action = plan_archive(source, tool, verifier)
+    if action.error:
+        return action
+    try:
+        if action.verifier:
+            members, empty_dirs = _list_external(source, action.verifier, event)
+        else:
+            members, empty_dirs = _read_builtin(source, action.backend, event=event)
+        return replace(action, members=members, empty_dirs=empty_dirs)
+    except TransferCancelled:
+        raise
+    except Exception as error:
+        return replace(action, error=f"无法读取清单：{error}")
 
 
 def _run_tool(command, output, errors, event) -> None:
@@ -201,7 +289,7 @@ def _run_tool(command, output, errors, event) -> None:
         raise ArchiveError(f"{Path(command[0]).name} 读取或校验失败：{detail or process.returncode}")
 
 
-def _convert_bsdtar(source: Path, spool: Path, verifier: str, event: threading.Event | None) -> None:
+def _stage_external(source, stage, verifier, selected, event):
     tool = find_bsdtar()
     if not tool:
         raise ArchiveError("未找到 bsdtar")
@@ -212,34 +300,40 @@ def _convert_bsdtar(source: Path, spool: Path, verifier: str, event: threading.E
         raise ArchiveError("压缩包格式与扩展名不符")
     # Some bsdtar readers emit damaged stored members without reporting their
     # CRC mismatch. Test the original archive before conversion and publication.
-    with spool.open("xb") as output, tempfile.TemporaryFile(dir=spool.parent) as errors:
+    with tempfile.TemporaryFile(dir=stage.parent) as errors:
         _run_tool([verifier, "t", "-bd", "--", str(source)], subprocess.DEVNULL, errors, event)
-        # The external reader writes TAR bytes only. All member paths are
-        # subsequently validated by the same code as the built-in TAR reader.
-        _run_tool([tool, "-cPf", "-", "--format", "pax", "@" + str(source)], output, errors, event)
+        command = [tool, "-cPf", "-", "--format", "pax", "@" + str(source)]
+        inventory = _Inventory()
+        # Stream the converted TAR. Unselected payloads never become files,
+        # even temporarily. The external reader never gets an output pathname.
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=errors, creationflags=_HIDDEN) as process:
+            try:
+                with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
+                    _read_tar_entries(archive, inventory, stage, selected, event)
+                while process.stdout.read(_CHUNK):
+                    check_cancel(event)
+                process.wait()
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        errors.seek(0)
+        detail = errors.read(1024).decode(errors="replace").strip()
+        if process.returncode or detail:
+            raise ArchiveError(f"bsdtar 无法完整读取此压缩包：{detail or process.returncode}")
+    return inventory.manifest()
 
 
-def extract_archive(source: Path, target: Path, action: ArchiveAction, event: threading.Event | None) -> None:
-    if action.error:
-        raise ArchiveError(action.error)
-    with tempfile.TemporaryDirectory(prefix=".tidyfiles-", dir=target.parent) as workspace:
-        stage = Path(workspace) / "files"
-        stage.mkdir()
-        try:
-            if action.backend == "ZIP":
-                _unzip(source, stage, event)
-            else:
-                if action.verifier:
-                    spool = Path(workspace) / "contents.tar"
-                    _convert_bsdtar(source, spool, action.verifier, event)
-                    source = spool
-                _untar(source, stage, event)
-        except TransferCancelled:
-            raise
-        except Exception as error:
-            # Codec and parser exceptions vary by format and Python version.
-            raise ArchiveError(f"{action.backend} 解压失败：{error}") from error
-        check_cancel(event)
-        if os.path.lexists(target):
-            raise ArchiveError(f"解压目标已存在：{target.name}")
-        stage.rename(target)
+def extract_archive(source: Path, stage: Path, action: ArchiveAction, selected: set[Path], event) -> None:
+    """Stage selected payloads. Reconcile the entire manifest before publication."""
+    try:
+        if action.verifier:
+            members, empty_dirs = _stage_external(source, stage, action.verifier, selected, event)
+        else:
+            members, empty_dirs = _read_builtin(source, action.backend, stage, selected, event)
+        if set(members) != set(action.members) or empty_dirs != action.empty_dirs:
+            raise ArchiveError("包内清单已改变，请重新扫描")
+    except TransferCancelled:
+        raise
+    except Exception as error:
+        raise ArchiveError(f"{action.backend} 解压失败：{error}") from error
