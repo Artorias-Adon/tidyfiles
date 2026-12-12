@@ -9,8 +9,10 @@ import json
 import signal
 import sys
 import threading
+from itertools import islice
 from pathlib import Path
 
+from .archive_jobs import compress, prepare
 from .archives import TransferCancelled, check_cancel
 from .gui_preview import build_preview, scan
 from .organizer import ConflictPolicy, Organizer, OrganizerError, stamp
@@ -35,6 +37,8 @@ def arguments(argv):
         parser.add_argument("--progress", action="store_true")
         parser.add_argument("--details", action="store_true")
         parser.add_argument("--limit", type=int, default=100)
+        parser.add_argument("--offset", type=int, default=0)
+        parser.add_argument("--password-stdin", action="store_true")
     args = parser.parse_args(argv[1:])
     if argv[0] == "run" and not args.help:
         if not args.config or len(args.config) != 1:
@@ -43,6 +47,10 @@ def arguments(argv):
             raise ValueError(f"--limit must be between 1 and {MAX_DETAIL_ROWS}")
         if args.confirm is not None and not args.execute:
             raise ValueError("--confirm requires --execute")
+        if args.offset < 0 or args.offset > sys.maxsize:
+            raise ValueError("Invalid --offset")
+        if args.password_stdin and args.config[0] == "-":
+            raise ValueError("--password-stdin requires --config FILE")
     return args
 
 
@@ -157,11 +165,11 @@ def _issues(inventory, view, result):
             yield "cleanup_failed", issue.path, issue.message
 
 
-def _bounded_details(rows, limit):
+def _bounded_details(rows, limit, offset=0):
     # Keep whole rows, accounting for UTF-8, JSON escaping and array delimiters.
     details = []
     remaining = MAX_DETAIL_BYTES - 2
-    for row in rows:
+    for row in islice(rows, offset, None):
         cost = len(_encode(row)) + (1 if details else 0)
         if len(details) == limit or cost > remaining:
             return details, True
@@ -193,6 +201,9 @@ def _outcome(args, inventory, view, result, delete, plan_id, confirm):
         summary["errors"] += 1
         if len(issues) < MAX_ISSUES:
             issues.append({"code": code, "path": str(path), "message": message[:500]})
+            action = inventory.result.archives.get(path)
+            if action and action.reason:
+                issues[-1]["reason"] = action.reason
     status = "ok"
     if result and result.cancelled:
         status = "cancelled"
@@ -202,7 +213,85 @@ def _outcome(args, inventory, view, result, delete, plan_id, confirm):
                "destination": str(plan.destination), "plan_id": plan_id,
                "requires_confirmation": confirm, "summary": summary, "issues": issues}
     if args.details:
-        payload["details"], payload["truncated"] = _bounded_details(_details(view, result, delete), args.limit)
+        payload["details"], payload["truncated"] = _bounded_details(
+            _details(view, result, delete), args.limit, args.offset)
+    return payload
+
+
+def _password(options, operation):
+    if not (options.extract or operation in {"archive_list", "archive_test"}) or options.tool == "bsdtar":
+        raise ValueError("Private input is only supported for built-in ZIP extraction, listing and testing")
+    if sys.stdin is None or sys.stdin.isatty():
+        raise ValueError("Pipe a private UTF-8 line to stdin. Interactive prompts are disabled")
+    try:
+        value = sys.stdin.buffer.readline(4098).removesuffix(b"\n").removesuffix(b"\r")
+        value.decode("utf-8")
+    except (UnicodeError, OSError):
+        raise ValueError("Private input must be a UTF-8 line") from None
+    if not value or len(value) > 4096 or b"\0" in value:
+        raise ValueError("Missing or invalid private input (1-4096 UTF-8 bytes)")
+    return value
+
+
+def _archive_rows(batch):
+    for job in batch.jobs:
+        yield {"kind": "archive", "source": str(job.source), "status": job.status,
+               "target": str(job.target) if job.target else None, "message": job.error[:500],
+               "backend": job.archive.backend if job.archive else "ZIP", "files": job.count, "bytes": job.size}
+        if job.archive:
+            for member in job.archive.members:
+                yield {"kind": "member", "source": str(job.source), "path": member.path.as_posix(),
+                       "bytes": member.size, "category": member.category.key}
+        else:
+            for path, entry in job.files:
+                if entry:
+                    yield {"kind": "input", "source": str(entry.source), "path": path.as_posix(),
+                           "bytes": entry.size, "target": str(job.target)}
+
+
+def _archive_run(engine, args, task, options, password, cancel, progress):
+    operation = task["operation"]
+    progress("scan")
+    batch = prepare(engine, options, operation, cancel, password=password, **task.get("compression", {}))
+    plan_id = batch.fingerprint(json.dumps(task, sort_keys=True).encode(), cancel)
+    if args.confirm is not None and args.confirm != plan_id:
+        return _error("invalid", "stale_plan", "Plan changed. Review a new preview before execution.")
+    jobs = batch.jobs
+    summary = {"scanned": batch.scanned, "archives": len(jobs), "selected": sum(j.count for j in jobs),
+               "selected_bytes": sum(j.size for j in jobs), "will_delete": 0,
+               "will_write": sum(j.status in {"compress", "renamed"} for j in jobs),
+               "will_skip": sum(j.status == "skip" for j in jobs)}
+    progress("plan", scanned=batch.scanned)
+    if args.execute:
+        progress("execute", total=len(jobs))
+        if operation == "compress":
+            batch = compress(batch, cancel, progress)
+        elif operation == "archive_test":
+            batch = prepare(engine, options, operation, cancel, password=password, verify=True)
+        summary.update(written=sum(j.status == "compressed" for j in batch.jobs),
+                       verified=sum(j.status == "verified" for j in batch.jobs), deleted=0)
+    issues = []
+    errors = 0
+    for issue in batch.issues:
+        errors += 1
+        if len(issues) < MAX_ISSUES:
+            issues.append({"code": "scan_issue", "path": str(issue.path), "message": issue.message[:500]})
+    for job in batch.jobs:
+        check_cancel(cancel)
+        if job.error:
+            errors += 1
+            if len(issues) < MAX_ISSUES:
+                issues.append({"code": "archive_error", "path": str(job.source), "message": job.error[:500]})
+                if job.archive and job.archive.reason:
+                    issues[-1]["reason"] = job.archive.reason
+    summary["errors"] = errors
+    ok = any(not job.error and job.status != "skip" for job in batch.jobs)
+    payload = {"status": "ok" if not errors else "partial" if ok else "failed",
+               "operation": operation, "mode": "execute" if args.execute else "preview",
+               "plan_id": plan_id, "requires_confirmation": False, "summary": summary, "issues": issues,
+               "destination": str(batch.destination) if batch.destination else None}
+    if args.details:
+        payload["details"], payload["truncated"] = _bounded_details(_archive_rows(batch), args.limit, args.offset)
     return payload
 
 
@@ -218,17 +307,21 @@ def run(args, cancel):
         task, config = _load_config(args.config[0])
     except (OSError, ValueError, RuntimeError) as error:
         return _error("invalid", "invalid_config", error)
+    options = task_options(task, config)
+    operation = task.get("operation", "organize")
+    password = _password(options, operation) if args.password_stdin else None
     # Once reads are complete, cancel cooperatively at safe points in the engine.
     signal.signal(signal.SIGINT, lambda *_: cancel.set())
-    options = task_options(task, config)
+    if operation != "organize":
+        return _archive_run(Organizer(), args, task, options, password, cancel, progress)
     confirm = options.delete_source or options.rules.cleanup_empty or options.conflict is ConflictPolicy.OVERWRITE
     if args.execute and confirm and not args.confirm:
         return _error("invalid", "confirmation_required", "Preview first, then use --execute --confirm PLAN_ID")
     engine = Organizer()
     progress("scan")
-    inventory, destination = scan(engine, options, None, cancel)
+    inventory, destination = scan(engine, options, None, cancel, password)
     progress("plan", scanned=len(inventory.result.files))
-    view = build_preview(engine, options, inventory, destination, cancel, desktop=False)
+    view = build_preview(engine, options, inventory, destination, cancel, desktop=False, password=password)
     plan_id = _plan_id(task, view, cancel)
     check_cancel(cancel)
     result = None
@@ -239,7 +332,7 @@ def run(args, cancel):
         try:
             result = engine.execute(
                 view.plan, delete_source=options.delete_source, conflict=options.conflict,
-                cancel_event=cancel, save_report=False,
+                cancel_event=cancel, save_report=False, password=password,
                 progress=on_transfer if args.progress else None,
             )
         except OrganizerError as error:

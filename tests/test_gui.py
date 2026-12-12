@@ -158,6 +158,63 @@ class WindowTests(Fixtures):
                 self.fail(app.status_detail)
             time.sleep(.01)
 
+    def test_archive_browser_selection_search_and_detection(self):
+        self.package("A.zip", partial=True)
+        self.package("B.zip", partial=True)
+        (self.source / "损坏.zip").write_bytes(b"broken")
+        (self.source / "散文件.txt").touch()
+        app = self.app
+        self.wait()
+        app.archive_btn.invoke()
+        dialog = app.archive_dialog
+        self.wait(lambda: not dialog.busy)
+        self.assertEqual(len(dialog.table.rows), 7)
+        dialog.only.set(True)
+        dialog.search.set("说明")
+        self.wait(lambda: not dialog.busy)
+        self.assertEqual(len(dialog.visible), 2)
+        dialog.select(False)
+        self.wait(lambda: not dialog.busy)
+        self.assertEqual(dialog.table.rows[1].checked, "no")
+        dialog.search.set("")
+        self.wait(lambda: not dialog.busy)
+        self.assertEqual(dialog.table.rows[0].checked, "some")
+        dialog.tabs[1].invoke()
+        self.wait(lambda: not dialog.busy)
+        dialog.action.invoke()
+        self.wait(lambda: not dialog.busy)
+        self.assertIn("成功 2", dialog.summary["text"])
+        self.assertIn("异常 1", dialog.summary["text"])
+        dialog.tabs[0].invoke()
+        self.wait(lambda: not dialog.busy)
+        dialog.action.invoke()
+        self.wait()
+        self.assertEqual(len(app.preview.files), 2)
+        self.assertTrue(app.extract_var.get())
+        self.assertFalse(self.output.exists())
+        self.assertTrue(all(row.output.member.name == "封面.png" for row in app.preview.files))
+
+    def test_archive_compress_dialog_and_preview(self):
+        self.package("相机.zip")
+        app = self.app
+        self.wait()
+        app.archive_btn.invoke()
+        dialog = app.archive_dialog
+        dialog.tabs[2].invoke()
+        dialog.mode.set("合并压缩")
+        dialog.name.set("交付.zip")
+        dialog._pack_mode()
+        self.wait(lambda: not dialog.busy)
+        self.assertEqual(dialog.table.rows[0].target, str(self.output / "交付.zip"))
+        self.assertFalse(self.output.exists())
+        dialog.action.invoke()
+        self.wait(lambda: not dialog.busy)
+        with zipfile.ZipFile(self.output / "交付.zip") as result:
+            self.assertEqual(result.namelist(), ["相机.zip"])
+        self.assertTrue((self.source / "相机.zip").is_file())
+        dialog.close()
+        self.wait()
+
     def test_cross_package_selection_execution_and_refresh(self):
         for n in range(32):
             self.package(f"图集{n:02}.zip", partial=True)

@@ -19,7 +19,8 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
 from .advanced import Advanced, rule_summary
-from .archives import TOOL_LABELS, TransferCancelled, find_7zip, find_bsdtar
+from .archives import ArchiveOptions, TOOL_LABELS, TransferCancelled, find_7zip, find_bsdtar
+from .archive_ui import ArchiveDialog
 from .categories import CATEGORIES
 from .gui_preview import FileRow, Inventory, Options, Preview, build_preview, scan
 from .organizer import ConflictPolicy, ExecutionResult, Operation, Organizer, ProgressEvent
@@ -55,6 +56,8 @@ class TidyFilesApp:
         self.extract_var = tk.BooleanVar(value=False)
         self.tool_label = tk.StringVar(value=TOOL_LABELS["auto"])
         self.seven_zip = ""
+        self.archives = ArchiveOptions()
+        self.archive_dialog = self.password = None
         self.conflict_label_var = tk.StringVar(value=ConflictPolicy(settings["conflict"]).label)
         self.category_vars = {
             c.key: tk.BooleanVar(value=c.key in settings["selected_categories"]) for c in CATEGORIES
@@ -254,7 +257,10 @@ class TidyFilesApp:
         section, header = self._section(parent, "archive")
         self.extract_check = Check(header, p, "批量解压", self.extract_var,
                                    self._on_archive_changed, kind="switch", font="section", height=28)
-        self.extract_check.pack(side="left", fill="x", expand=True)
+        self.extract_check.pack(side="left")
+        self.archive_btn = Button(header, p, "选成员 · 检测 · 压缩", self._archive_dialog,
+                                  kind="secondary", width=150, height=30, font="label")
+        self.archive_btn.pack(side="right")
         row = tk.Frame(section, bg=CARD)
         row.pack(fill="x", pady=(p(6), p(5)))
         self._label(row, "解压工具", color=MUTED).pack(side="left", padx=(0, p(12)))
@@ -661,7 +667,18 @@ class TidyFilesApp:
             (self.source_var if source else self.destination_var).set(str(Path(path)))
             self._schedule(delay=0)
 
+    def _archive_dialog(self):
+        if self.archive_dialog:
+            self.archive_dialog.lift()
+        elif self.source_var.get().strip():
+            self.archive_dialog = ArchiveDialog(self)
+        else:
+            self.source_entry.focus_set()
+            self._status(WARNING, "请先选择源文件夹", "选好源文件夹后可浏览压缩包、检测或压缩")
+
     def _on_archive_changed(self):
+        if not self.extract_var.get() or self.tool_label.get() == TOOL_LABELS["bsdtar"]:
+            self.password = None
         if self.extract_var.get() and not self.tools_detected and not self.probe_pending:
             self._probe()
         self._start_scan()
@@ -726,7 +743,7 @@ class TidyFilesApp:
             self.seven_zip, self.categorize_var.get(),
             frozenset(key for key, var in self.category_vars.items() if var.get()),
             POLICIES[self.conflict_label_var.get()],
-            self.extra_sources, self.rules, self.delete_var.get(), filter_flat=True,
+            self.extra_sources, self.rules, self.delete_var.get(), filter_flat=True, archives=self.archives,
         )
 
     def _update_controls(self):
@@ -734,7 +751,7 @@ class TidyFilesApp:
         extracting = self.extract_var.get()
         for widget in (self.source_browse, self.destination_browse, self.recursive_check,
                        self.extract_check, self.categorize_toggle, self.delete_check, self.advanced_btn,
-                       self.clear_btn, self.edit_btn):
+                       self.clear_btn, self.edit_btn, self.archive_btn):
             widget.update_style(enabled=enabled)
         for entry in (self.source_entry, self.destination_entry):
             entry.configure(state="normal" if enabled else "disabled")
@@ -752,6 +769,16 @@ class TidyFilesApp:
             tool_hint = "仅处理 7z 和 RAR 压缩包"
         else:
             tool_hint = "内置 ZIP / TAR   ·   " + getattr(self, "external_hint", "可选 7-Zip")
+        if extracting and (self.archives != ArchiveOptions() or self.password):
+            opts = self.archives
+            parts = [f"展开 {opts.depth} 层", "仅包内" if opts.only else "含普通文件"]
+            if opts.members is not None:
+                parts.append("已指定成员")
+            if opts.suffixes or opts.ignore_junk:
+                parts.append("已筛选")
+            if self.password:
+                parts.append("已输密码")
+            tool_hint = " · ".join(parts)
         self.tool_hint.configure(text=tool_hint)
         hint = "勾选要整理的文件类型"
         if extracting:
@@ -779,6 +806,8 @@ class TidyFilesApp:
             self.cancel_btn.pack_forget()
 
     def _source_changed(self, *_args):
+        self.archives = ArchiveOptions()
+        self.password = None
         self.delete_var.set(False)
         self.rules = replace(self.rules, cleanup_empty=False)
         self._rules_changed()
@@ -831,16 +860,17 @@ class TidyFilesApp:
         self.scan_cancel = cancel = threading.Event()
         token, messages = self.generation, self.worker_queue
         cached, organizer = self.inventory, self.organizer
+        password = self.password
 
         def work():
             start = time.perf_counter()
             try:
-                inventory, destination = scan(organizer, options, cached, cancel)
+                inventory, destination = scan(organizer, options, cached, cancel, password)
                 if cancel.is_set():
                     return
                 if inventory is not cached:
                     messages.put(("inventory", token, inventory))
-                preview = build_preview(organizer, options, inventory, destination, cancel)
+                preview = build_preview(organizer, options, inventory, destination, cancel, password=password)
                 if not cancel.is_set():
                     messages.put(("preview", token, preview, time.perf_counter()-start, completion))
             except TransferCancelled:
@@ -848,7 +878,7 @@ class TidyFilesApp:
             except Exception as error:
                 messages.put(("error", token, str(error)))
 
-        threading.Thread(target=work, daemon=True, name="tidyfiles-preview").start()
+        threading.Thread(target=work, daemon=False, name="tidyfiles-preview").start()
 
     def _ready(self, preview, elapsed, completion):
         self._invalidate()
@@ -924,13 +954,14 @@ class TidyFilesApp:
         self.progress.configure(mode="determinate", maximum=total, value=0)
         self._status(ACCENT, f"正在整理  0 / {total:,}", "按 Esc 可取消，已写入的文件会保留")
         messages, organizer = self.worker_queue, self.organizer
+        password = self.password
         progress = self.latest_progress
         progress.clear()
 
         def work():
             try:
                 result = organizer.execute(preview.plan, delete_source=delete, conflict=preview.conflict,
-                                           progress=progress.append, cancel_event=cancel)
+                                           progress=progress.append, cancel_event=cancel, password=password)
                 messages.put(("done", result, summarize(result)))
             except Exception as error:
                 messages.put(("failed", str(error)))
@@ -938,6 +969,7 @@ class TidyFilesApp:
         threading.Thread(target=work, daemon=True, name="tidyfiles-run").start()
 
     def _finish_run(self, result, summary):
+        self.password = None
         self.busy = False
         self.delete_var.set(False)
         self.rules = replace(self.rules, cleanup_empty=False)
@@ -1018,6 +1050,10 @@ class TidyFilesApp:
             messagebox.showerror("无法打开", str(error), parent=self.root)
 
     def _on_close(self):
+        if self.archive_dialog:
+            self.archive_dialog.close()
+            if self.archive_dialog:
+                return
         if self.closing:
             return
         if self.busy:

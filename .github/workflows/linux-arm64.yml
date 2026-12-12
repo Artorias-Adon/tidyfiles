@@ -56,7 +56,7 @@ jobs:
           printf '%s' "$task" | tidyfiles run --config - --json --execute --confirm "$id" > result.json
           python3 -c 'import json; assert json.load(open("result.json"))["summary"]["written"] == 1'
           cmp '输入 目录/原件.txt' '输出/原件.txt'
-          for suite in core archives tasks headless; do
+          for suite in core archives archive_jobs tasks headless; do
             python3 -m unittest discover -s agent-tests -p "test_$suite.py" -v
           done
           SH

@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 from .archives import (
-    TOOL_LABELS, ArchiveAction, Member, TransferCancelled, check_cancel, extract_archive, inspect_archive,
+    TOOL_LABELS, ArchiveAction, ArchiveOptions, Member, TransferCancelled, archive_candidate,
+    check_cancel, extract_archive, inspect_archive,
 )
 from .categories import CATEGORIES, CATEGORY_BY_KEY, Category, category_for
 from .paths import reports_dir, reservation_key, resolve_path
@@ -92,7 +93,7 @@ class ScanResult:
     issues: tuple[ScanIssue, ...] = ()
     cancelled: bool = False
     archives: dict[Path, ArchiveAction] = field(default_factory=dict)
-    archive_options: tuple[str, str] | None = None
+    archive_options: tuple[str, str, int, bool, bool] | None = None
     roots: tuple[Path, ...] = ()
     directories: tuple[Path, ...] = ()
     protected_sources: frozenset[Path] = field(init=False, repr=False, compare=False)
@@ -198,8 +199,9 @@ class Plan:
                 omitted = len(item.archive.members) - len(item.outputs)
                 if not item.outputs:
                     yield "  没有匹配的成员，保留原包"
-                elif omitted or item.archive.empty_dirs:
-                    yield f"  {omitted} 个文件未选，{item.archive.empty_dirs} 个空目录，保留原包"
+                elif omitted or item.archive.empty_dirs or item.archive.empty_archives:
+                    yield (f"  {omitted} 个文件未选，{item.archive.empty_dirs} 个空目录，"
+                           f"{item.archive.empty_archives} 个空包，保留原包")
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +316,9 @@ class Organizer:
         extract: bool = False,
         archive_tool: str = "auto",
         seven_zip: str = "",
+        archives: ArchiveOptions = ArchiveOptions(),
+        password: bytes | None = None,
+        verify: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> ScanResult:
         """Scan ``source`` and classify every regular file.
@@ -376,17 +381,20 @@ class Organizer:
                 pending.append((directory / name, relative / name))
 
         files.sort(key=lambda item: (str(item.relative).casefold(), str(item.relative)))
-        archives = {}
+        manifests = {}
         if extract and not cancelled:
             try:
                 for entry in files:
                     check_cancel(cancel_event)
-                    if entry.category.key == "archives":
-                        archives[entry.source] = inspect_archive(entry.source, archive_tool, seven_zip, cancel_event)
+                    if archive_candidate(entry.source):
+                        manifests[entry.source] = inspect_archive(
+                            entry.source, archive_tool, seven_zip, cancel_event, archives.depth, password, verify,
+                            archives.ignore_junk)
             except TransferCancelled:
                 cancelled = True
-        return ScanResult(source_path, tuple(files), tuple(issues), cancelled, archives,
-                          (archive_tool, seven_zip) if extract else None, (source_path,), tuple(directories))
+        key = (archive_tool, seven_zip, archives.depth, bool(password), archives.ignore_junk) if extract else None
+        return ScanResult(source_path, tuple(files), tuple(issues), cancelled, manifests,
+                          key, (source_path,), tuple(directories))
 
     def build_plan(
         self,
@@ -398,6 +406,8 @@ class Organizer:
         extract: bool = False,
         archive_tool: str = "auto",
         seven_zip: str = "",
+        archives: ArchiveOptions = ArchiveOptions(),
+        password: bytes | None = None,
         rules: Rules | None = None,
         filter_flat: bool = False,
         cancel_event: threading.Event | None = None,
@@ -432,9 +442,9 @@ class Organizer:
         ordinary = []
         for entry in scan.files:
             check_cancel(cancel_event)
-            if extract and entry.category.key == "archives":
+            if extract and archive_candidate(entry.source):
                 candidates.append(entry)
-            elif matches(entry):
+            elif not (extract and archives.only) and matches(entry):
                 candidates.append(entry)
                 ordinary.append(entry)
         skipped = duplicates(ordinary, rules.deduplicate, cancel_event)
@@ -449,15 +459,17 @@ class Organizer:
         planned: list[PlannedFile] = []
         for entry in candidates:
             check_cancel(cancel_event)
-            if extract and entry.category.key == "archives":
-                if scan.archive_options == (archive_tool, seven_zip) and entry.source in scan.archives:
+            if extract and archive_candidate(entry.source):
+                key = archive_tool, seven_zip, archives.depth, bool(password), archives.ignore_junk
+                if scan.archive_options == key and entry.source in scan.archives:
                     archive = scan.archives[entry.source]
                 else:
-                    archive = inspect_archive(entry.source, archive_tool, seven_zip, cancel_event)
+                    archive = inspect_archive(entry.source, archive_tool, seven_zip, cancel_event,
+                                              archives.depth, password, False, archives.ignore_junk)
                 outputs = []
                 for member in archive.members:
                     check_cancel(cancel_event)
-                    if matches(entry, member):
+                    if archives.matches(entry.source, member.path) and matches(entry, member):
                         outputs.append(output_for(member.path, member.category, member.size, member.path))
                 planned.append(PlannedFile(entry, destination_path, tuple(outputs), archive))
             elif entry.source not in skipped:
@@ -495,6 +507,7 @@ class Organizer:
         progress: Callable[[ProgressEvent], None] | None = None,
         cancel_event: threading.Event | None = None,
         save_report: bool = True,
+        password: bytes | None = None,
         reports_directory: str | os.PathLike[str] | None = None,
     ) -> ExecutionResult:
         """Execute a plan. Only delete_source=True authorizes source removal."""
@@ -550,7 +563,8 @@ class Organizer:
                 if source.resolve() != source:
                     raise OSError("源文件已改变或包含链接")
                 if item.archive:
-                    status, message, complete = _transfer_archive(item, conflict, targets, cancel_event, members)
+                    status, message, complete = _transfer_archive(item, conflict, targets, cancel_event, members,
+                                                                 password)
                 else:
                     target, resolution = _transfer_output(item, item.outputs[0], source, conflict, targets, cancel_event)
                     complete = resolution not in {"skip", "in_place"}
@@ -783,7 +797,7 @@ def _transfer_output(
 
 def _transfer_archive(
     item: PlannedFile, conflict: ConflictPolicy, targets: _Targets,
-    event: threading.Event | None, members: list[MemberOutcome],
+    event: threading.Event | None, members: list[MemberOutcome], password=None,
 ) -> tuple[str, str, bool]:
     archive = item.archive
     if archive.error:
@@ -796,7 +810,7 @@ def _transfer_archive(
     with tempfile.TemporaryDirectory(prefix=".tidyfiles-", dir=item.target_dir) as workspace:
         stage = Path(workspace) / "files"
         stage.mkdir()
-        extract_archive(item.entry.source, stage, archive, selected, event)
+        extract_archive(item.entry.source, stage, archive, selected, event, password)
         for output in item.outputs:
             try:
                 target, resolution = _transfer_output(item, output, stage / output.member, conflict, targets, event)
@@ -809,10 +823,11 @@ def _transfer_archive(
     skipped = sum(member.status == "skipped" for member in members)
     written = len(members) - skipped
     omitted = len(archive.members) - len(members)
-    complete = not (skipped or omitted or archive.empty_dirs)
+    complete = not (skipped or omitted or archive.empty_dirs or archive.empty_archives)
     message = f"{archive.backend} 已提取 {written} 个文件。"
     if not complete:
-        message += f" 已保留原包（未选 {omitted}，同名略过 {skipped}，空目录 {archive.empty_dirs}）。"
+        message += (f" 已保留原包（未选 {omitted}，同名略过 {skipped}，空目录 {archive.empty_dirs}，"
+                    f"空包 {archive.empty_archives}）。")
     return "extracted" if written else "skipped", message, complete
 
 
@@ -839,10 +854,13 @@ class _Targets:
         event: threading.Event | None = None,
     ) -> tuple[Path, str]:
         target = output.target
-        key = reservation_key(target)
         if (output.member is None and conflict is ConflictPolicy.OVERWRITE and target.exists()
                 and item.entry.source.exists() and item.entry.source.samefile(target)):
             return target, "in_place"
+        return self.choose_path(target, conflict, event)
+
+    def choose_path(self, target, conflict, event=None):
+        key = reservation_key(target)
         if key not in self.reserved:
             if not os.path.lexists(target):
                 return target, "normal"

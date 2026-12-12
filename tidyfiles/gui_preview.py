@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Event
 
-from .archives import check_cancel
+from .archives import ArchiveOptions, check_cancel
 from .categories import CATEGORIES
 from .organizer import (
     ConflictPolicy, Organizer, OrganizerError, Plan, PlannedFile, PlannedOutput,
@@ -33,6 +33,7 @@ class Options:
     delete_source: bool = False
     filter_flat: bool = False
     config_path: Path | None = None
+    archives: ArchiveOptions = ArchiveOptions()
 
 
 @dataclass(slots=True)
@@ -46,7 +47,7 @@ class Inventory:
 
 
 def scan(organizer: Organizer, options: Options, cached: Inventory | None,
-         cancel: Event) -> tuple[Inventory, Path]:
+         cancel: Event, password=None) -> tuple[Inventory, Path]:
     source = resolve_path(options.source)
     roots = tuple(dict.fromkeys([source, *(resolve_path(path) for path in options.extra_sources)]))
     destination = resolve_path(options.destination) if options.destination else source / "整理结果"
@@ -55,7 +56,8 @@ def scan(organizer: Organizer, options: Options, cached: Inventory | None,
     if destination.exists() and not destination.is_dir():
         raise OrganizerError("输出路径已被文件占用，请选择文件夹。")
     exclusion = destination if any(root in destination.parents for root in roots) else None
-    archive_options = (options.tool, options.seven_zip) if options.extract else None
+    archive_options = (options.tool, options.seven_zip, options.archives.depth, bool(password),
+                       options.archives.ignore_junk) if options.extract else None
     check_cancel(cancel)
     if (cached and cached.result.roots == roots and cached.exclusion == exclusion
             and cached.recursive == options.recursive
@@ -65,7 +67,7 @@ def scan(organizer: Organizer, options: Options, cached: Inventory | None,
     result = organizer.scan_many(
         roots, recursive=options.recursive, exclude=[p for p in (exclusion, options.config_path) if p],
         extract=options.extract, archive_tool=options.tool, seven_zip=options.seven_zip,
-        cancel_event=cancel,
+        cancel_event=cancel, archives=options.archives, password=password,
     )
     check_cancel(cancel)
     counts = {category.key: 0 for category in CATEGORIES}
@@ -185,13 +187,14 @@ def _desktop_skips(preview: Preview, inventory: Inventory) -> dict[Path, list[Pa
 
 
 def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
-                  destination: Path, cancel: Event, *, desktop: bool = True) -> Preview:
+                  destination: Path, cancel: Event, *, desktop: bool = True, password=None) -> Preview:
     """Resolve one shared plan. Agent runs can omit display-only rows and duplicate groups."""
     plan = organizer.build_plan(
         inventory.result, destination, categorized=options.categorized,
         selected_categories=options.selected, extract=options.extract,
         archive_tool=options.tool, seven_zip=options.seven_zip,
         rules=options.rules, filter_flat=options.filter_flat, cancel_event=cancel,
+        archives=options.archives, password=password,
     )
     if options.config_path:
         plan = replace(plan, protected_sources=plan.protected_sources | {options.config_path})
@@ -270,6 +273,8 @@ def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
             notes.append(f"{total - count} 个未选")
         if archive.empty_dirs:
             notes.append(f"{archive.empty_dirs} 个空目录")
+        if archive.empty_archives:
+            notes.append(f"{archive.empty_archives} 个空包")
         if skipped:
             notes.append(f"{skipped} 个未写入")
         if reason or notes:
