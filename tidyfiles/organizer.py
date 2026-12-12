@@ -524,7 +524,8 @@ class Organizer:
         cancelled = bool(cancel_event and cancel_event.is_set())
 
         try:
-            if plan.files and not (cancel_event and cancel_event.is_set()):
+            # A failed inventory or an empty member selection has no output to stage.
+            if not cancelled and any(item.outputs for item in plan.files):
                 plan.destination.mkdir(parents=True, exist_ok=True)
         except OSError as error:
             raise OrganizerError(f"无法创建输出文件夹：{error}") from error

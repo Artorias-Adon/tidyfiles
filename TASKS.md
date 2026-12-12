@@ -10,7 +10,7 @@ python -m tidyfiles run --config task.json --json --preview --details
 python -m tidyfiles run --config task.json --json --execute
 ```
 
-第一条命令返回协议 `version`、软件 `app_version`、`operations`、字段结构 `schema`、分类及扩展名 `types`、本机解压后端 `backends`、`exit_codes` 和最小任务 `example`。后端探测取决于本进程的 PATH 和本机安装，列出的解码器不保证每个包都能成功读取。
+第一条命令返回协议 `version`、软件 `app_version`、`operations`、字段结构 `schema`、分类及扩展名 `types`、本机解压后端 `backends`、输出上限 `limits`、`exit_codes` 和最小任务 `example`。后端探测取决于本进程的 PATH 和本机安装，列出的解码器不保证每个包都能成功读取。
 
 把以下内容保存为 UTF-8 的 `task.json` 即可预览当前工作目录第一层。配置文件本身会从扫描中排除。执行会把选中的文件复制到当前目录的「整理结果」下。
 
@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory() as folder:
 
 ## 输出与退出码
 
-`run` 和 `capabilities` 默认输出 UTF-8 JSON，支持显式 `--json`。标准输出始终只有一份结果。输入文件或 `--config -` 的标准输入接受 UTF-8，兼容 BOM。打开 `--progress` 后，标准错误逐行输出 JSON 事件，`event` 包括 `scan`、`plan`、`execute`、`transfer`，最后一种有 `done`、`total` 和 `status`。进度按源项计算。
+`run` 和 `capabilities` 默认输出 UTF-8 JSON，支持显式 `--json`。标准输出始终只有一份结果。配置接受 UTF-8，兼容 BOM。请提供普通文件，或使用 `--config -` 通过管道或重定向传入一份任务，写完关闭输入端。直接从交互终端读取会返回 `invalid_config`。打开 `--progress` 后，标准错误逐行输出 JSON 事件，`event` 包括 `scan`、`plan`、`execute`、`transfer`，最后一种有 `done`、`total` 和 `status`。进度按源项计算。
 
 | status | 退出码 | 含义 |
 | --- | --- | --- |
@@ -138,4 +138,4 @@ with tempfile.TemporaryDirectory() as folder:
 - 预览或执行结果包含 `mode`、`destination`、`plan_id`、`requires_confirmation`、`summary` 和最多 10 条 `issues`。逐项问题码有 `scan_issue`、`archive_error`、`target_error`、`transfer_failed`、`cleanup_failed`。总问题数见 `summary.errors`。
 - `scanned` 和 `planned_sources` 以源文件或原包计数。`selected`、`selected_bytes`、`conflicts`、`will_write`、`will_skip` 按输出文件计数。`duplicates` 为另计的查重副本数。`will_delete` 表示预计删除的源项数。`cleanup_candidates` 为候选空目录数。
 - 执行另有 `written`、`copied`、`moved`、`extracted_archives`、`skipped_sources`、`skipped_members`、`failed_sources`、`deleted`、`removed_dirs`。`written` 计普通文件和包内实际写入成员。实际结果优先于预估。
-- 默认无明细。使用 `--details` 获取 `details` 和 `truncated`，默认最多 100 行，`--limit N` 范围为 1–1000。每行有 `kind` 和 `source`。预览的 `file` 行给出 `member`、`target`、`action`、`bytes`、`category`、`delete_if_complete`，另有 `archive` 汇总行。执行的 `source` 行包含 `status`、`target`、`deleted` 和说明，`member` 行给出实际成员路径与状态。两种模式都可有 `duplicate`（`kept` 为选中来源）和 `directory` 行。
+- 默认无明细。使用 `--details` 获取 `details` 和 `truncated`，默认最多 100 行，`--limit N` 范围为 1–1000。明细数组的 UTF-8 编码最多 256 KiB。达到任一上限而省略记录时，`truncated` 为 `true`，只返回完整行，摘要统计仍覆盖全部项目。每行有 `kind` 和 `source`。预览的 `file` 行给出 `member`、`target`、`action`、`bytes`、`category`、`delete_if_complete`，另有 `archive` 汇总行。执行的 `source` 行包含 `status`、`target`、`deleted` 和说明，`member` 行给出实际成员路径与状态。两种模式都可有 `duplicate`（`kept` 为选中来源）和 `directory` 行。

@@ -1,0 +1,62 @@
+name: Linux ARM64 agent
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  headless:
+    runs-on: ubuntu-24.04-arm
+    container: debian:bookworm-slim
+    timeout-minutes: 12
+    steps:
+      - name: Prepare minimal Debian arm64
+        run: |
+          test "$(uname -m)" = aarch64
+          test "$(dpkg --print-architecture)" = arm64
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git python3-venv
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the base package without extras
+        run: |
+          python3 -m venv /opt/agent
+          /opt/agent/bin/python3 -m pip install --no-deps .
+          cp -R tests /tmp/agent-tests
+      - name: Exercise installed entry points and engine outside checkout as a regular user
+        run: |
+          cd /tmp
+          runuser -u nobody -- env -i HOME=/tmp LANG=C.UTF-8 PATH=/opt/agent/bin:/usr/bin:/bin sh -eu <<'SH'
+          python3 - <<'PY'
+          import importlib.util, os, platform, shutil, sys, tidyfiles
+          print(platform.machine(), sys.version, tidyfiles.__file__)
+          assert os.geteuid() != 0 and platform.machine() == "aarch64"
+          assert tidyfiles.__file__.startswith(sys.prefix + "/")
+          assert not any(os.getenv(name) for name in ("DISPLAY", "WAYLAND_DISPLAY"))
+          for module in ("tkinter", "_tkinter", "PIL", "cv2"):
+              assert importlib.util.find_spec(module) is None, module
+          for tool in ("bsdtar", "7z", "7zz", "ffmpeg", "ffprobe"):
+              assert shutil.which(tool) is None, tool
+          PY
+          mkdir '输入 目录'
+          printf 'hello\n' > '输入 目录/原件.txt'
+          task='{"version":1,"sources":["输入 目录"],"destination":"输出","flat":true}'
+          python3 -m tidyfiles capabilities --json | python3 -m json.tool >/dev/null
+          if tidyfiles 2>hint; then exit 1; fi
+          grep -F 'capabilities --json' hint
+          printf '%s' "$task" | tidyfiles-cli run --config - --json --preview > preview.json
+          test ! -e 输出
+          id=$(python3 -c 'import json; print(json.load(open("preview.json"))["plan_id"])')
+          printf '%s' "$task" | tidyfiles run --config - --json --execute --confirm "$id" > result.json
+          python3 -c 'import json; assert json.load(open("result.json"))["summary"]["written"] == 1'
+          cmp '输入 目录/原件.txt' '输出/原件.txt'
+          for suite in core archives tasks headless; do
+            python3 -m unittest discover -s agent-tests -p "test_$suite.py" -v
+          done
+          SH

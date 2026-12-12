@@ -45,7 +45,7 @@ def find_bsdtar() -> str | None:
         if path:
             try:
                 probe = subprocess.run(
-                    [path, "--version"], capture_output=True, timeout=3,
+                    [path, "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=3,
                     creationflags=_HIDDEN, check=True,
                 )
                 if probe.stdout.lower().startswith(b"bsdtar "):
@@ -82,7 +82,7 @@ def find_7zip(custom: str = "") -> tuple[str, frozenset[str]]:
             continue
         candidate = str(Path(candidate).resolve())
         try:
-            info = subprocess.run([candidate, "i"], capture_output=True, check=True,
+            info = subprocess.run([candidate, "i"], stdin=subprocess.DEVNULL, capture_output=True, check=True,
                                   creationflags=_HIDDEN, timeout=5)
         except (OSError, subprocess.SubprocessError):
             continue

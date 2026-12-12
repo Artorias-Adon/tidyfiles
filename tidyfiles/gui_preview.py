@@ -166,19 +166,9 @@ class Preview:
         return "全部写入成功后删除原包" if archive else "写入成功后删除源文件"
 
 
-def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
-                  destination: Path, cancel: Event) -> Preview:
-    plan = organizer.build_plan(
-        inventory.result, destination, categorized=options.categorized,
-        selected_categories=options.selected, extract=options.extract,
-        archive_tool=options.tool, seven_zip=options.seven_zip,
-        rules=options.rules, filter_flat=options.filter_flat, cancel_event=cancel,
-    )
-    if options.config_path:
-        plan = replace(plan, protected_sources=plan.protected_sources | {options.config_path})
-    preview = Preview(plan, options.conflict)
+def _desktop_skips(preview: Preview, inventory: Inventory) -> dict[Path, list[Path]]:
     groups = {}
-    for source, kept in plan.duplicates.items():
+    for source, kept in preview.plan.duplicates.items():
         groups.setdefault(kept, []).append(source)
         note = f"内容相同，已选择 {kept}"
         preview.skipped.append(InfoRow(
@@ -191,13 +181,30 @@ def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
             issue.path, None, issue.message, "error",
         ))
         preview.retained[issue.path] = "保留原件"
+    return groups
+
+
+def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
+                  destination: Path, cancel: Event, *, desktop: bool = True) -> Preview:
+    """Resolve one shared plan. Agent runs can omit display-only rows and duplicate groups."""
+    plan = organizer.build_plan(
+        inventory.result, destination, categorized=options.categorized,
+        selected_categories=options.selected, extract=options.extract,
+        archive_tool=options.tool, seven_zip=options.seven_zip,
+        rules=options.rules, filter_flat=options.filter_flat, cancel_event=cancel,
+    )
+    if options.config_path:
+        plan = replace(plan, protected_sources=plan.protected_sources | {options.config_path})
+    preview = Preview(plan, options.conflict)
+    groups = _desktop_skips(preview, inventory) if desktop else {}
 
     # Use the engine's resolver and the same reservation order as execution.
     targets = _Targets(plan.protected_sources, directories=plan.output_dirs)
     checked_dirs: set[Path] = set()
     overwrites = {}
     source_stamps = {} if options.delete_source or options.conflict is ConflictPolicy.OVERWRITE else None
-    totals = {c.key: [0, 0, 0, set()] for c in CATEGORIES}
+    categories = CATEGORIES if desktop else ()
+    totals = {c.key: [0, 0, 0, set()] for c in categories}
     for item in plan.files:
         check_cancel(cancel)
         archive, entry = item.archive, item.entry
@@ -226,17 +233,19 @@ def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
                 action = "extract" if archive else "copy"
             row = FileRow(item, output, target, action, error_text)
             preview.files.append(row)
-            total = totals[output.category.key]
-            total[0] += 1
-            total[1] += int(archive is not None)
-            total[2] += output.size
-            total[3].add(output.target.parent)
+            if desktop:
+                total = totals[output.category.key]
+                total[0] += 1
+                total[1] += int(archive is not None)
+                total[2] += output.size
+                total[3].add(output.target.parent)
             preview.size += output.size
             preview.packed += int(archive is not None)
             if action in ("renamed", "overwrite", "skip", "in_place"):
                 preview.conflicts.append(row)
             if action in ("skip", "in_place", "error", "blocked"):
-                preview.skipped.append(row)
+                if desktop:
+                    preview.skipped.append(row)
                 skipped += 1
                 preview.retained[entry.source] = "保留原件"
             else:
@@ -250,7 +259,7 @@ def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
         if not reason and not count:
             reason = "没有匹配的包内文件"
         action = "error" if archive.error else "skip" if not count else "extract"
-        if reason:
+        if reason and desktop:
             preview.skipped.append(InfoRow(
                 (entry.source.name, str(entry.relative.parent) if entry.relative.parent.parts else "源文件夹",
                  reason, "—", ACTIONS[action]),
@@ -289,7 +298,7 @@ def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
                     (f"{number} · {'选中' if primary else '副本'}", path.name, str(path.parent), size, label),
                     path, row.target if primary else None, note, action,
                 ))
-    for category in CATEGORIES:
+    for category in categories:
         count, packed, size, folders = totals[category.key]
         if count:
             folder = next(iter(folders)) if len(folders) == 1 else destination
@@ -307,9 +316,10 @@ def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
         for path in cleanup:
             info = path.lstat()
             cleanup_ids[path] = (info.st_dev, info.st_ino)
-            note = "仅在整理无失败且目录实际为空时删除"
-            preview.cleanup.append(InfoRow((path.name, str(path.parent), note, "—", "清理"),
-                                           path, None, note))
+            if desktop:
+                note = "仅在整理无失败且目录实际为空时删除"
+                preview.cleanup.append(InfoRow((path.name, str(path.parent), note, "—", "清理"),
+                                               path, None, note))
     preview.plan = replace(plan, cleanup=cleanup, cleanup_ids=cleanup_ids, source_stamps=source_stamps,
                            overwrites=overwrites, retain=frozenset(preview.retained))
     return preview

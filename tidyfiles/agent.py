@@ -9,13 +9,12 @@ import json
 import signal
 import sys
 import threading
-from itertools import islice
 from pathlib import Path
 
 from .archives import TransferCancelled, check_cancel
 from .gui_preview import build_preview, scan
 from .organizer import ConflictPolicy, Organizer, OrganizerError, stamp
-from .tasks import EXIT_CODES, VERSION, capabilities, task_options
+from .tasks import EXIT_CODES, MAX_DETAIL_BYTES, MAX_DETAIL_ROWS, MAX_ISSUES, VERSION, capabilities, task_options
 
 
 class Parser(argparse.ArgumentParser):
@@ -40,8 +39,8 @@ def arguments(argv):
     if argv[0] == "run" and not args.help:
         if not args.config or len(args.config) != 1:
             raise ValueError("Specify exactly one --config FILE or --config -")
-        if not 1 <= args.limit <= 1000:
-            raise ValueError("--limit must be between 1 and 1000")
+        if not 1 <= args.limit <= MAX_DETAIL_ROWS:
+            raise ValueError(f"--limit must be between 1 and {MAX_DETAIL_ROWS}")
         if args.confirm is not None and not args.execute:
             raise ValueError("--confirm requires --execute")
     return args
@@ -60,9 +59,26 @@ def _invalid_constant(value):
     raise ValueError(f"Invalid JSON number: {value}")
 
 
+def _load_config(path):
+    config = None if path == "-" else Path(path).resolve()
+    if config is None:
+        if sys.stdin is None or sys.stdin.isatty():
+            raise ValueError("Pipe a UTF-8 JSON task to --config - or use --config FILE")
+        data = sys.stdin.buffer.read()
+    else:
+        if not config.is_file():
+            raise ValueError("--config requires a regular file or - for stdin")
+        data = config.read_bytes()
+    task = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_object, parse_constant=_invalid_constant)
+    return task, config
+
+
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+
+
 def _emit(payload, stream):
-    line = json.dumps({"version": VERSION, **payload}, ensure_ascii=False, separators=(",", ":"))
-    stream.buffer.write((line + "\n").encode("utf-8", "backslashreplace"))
+    stream.buffer.write(_encode({"version": VERSION, **payload}) + b"\n")
     stream.buffer.flush()
 
 
@@ -86,6 +102,7 @@ def _plan_id(task, view, cancel):
         add(entry.source, entry.size, entry.mtime_ns, (plan.source_stamps or {}).get(entry.source),
             view.retained.get(entry.source), item.archive.backend if item.archive else None)
     for row in view.files:
+        check_cancel(cancel)
         add(row.item.entry.source, row.output.member, row.output.size, row.target, row.action,
             plan.overwrites.get(row.target))
     for path in plan.cleanup:
@@ -140,6 +157,19 @@ def _issues(inventory, view, result):
             yield "cleanup_failed", issue.path, issue.message
 
 
+def _bounded_details(rows, limit):
+    # Keep whole rows, accounting for UTF-8, JSON escaping and array delimiters.
+    details = []
+    remaining = MAX_DETAIL_BYTES - 2
+    for row in rows:
+        cost = len(_encode(row)) + (1 if details else 0)
+        if len(details) == limit or cost > remaining:
+            return details, True
+        details.append(row)
+        remaining -= cost
+    return details, False
+
+
 def _outcome(args, inventory, view, result, delete, plan_id, confirm):
     plan = view.plan
     summary = {
@@ -161,7 +191,7 @@ def _outcome(args, inventory, view, result, delete, plan_id, confirm):
     issues = []
     for code, path, message in _issues(inventory, view, result):
         summary["errors"] += 1
-        if len(issues) < 10:
+        if len(issues) < MAX_ISSUES:
             issues.append({"code": code, "path": str(path), "message": message[:500]})
     status = "ok"
     if result and result.cancelled:
@@ -172,8 +202,7 @@ def _outcome(args, inventory, view, result, delete, plan_id, confirm):
                "destination": str(plan.destination), "plan_id": plan_id,
                "requires_confirmation": confirm, "summary": summary, "issues": issues}
     if args.details:
-        rows = list(islice(_details(view, result, delete), args.limit + 1))
-        payload.update(details=rows[:args.limit], truncated=len(rows) > args.limit)
+        payload["details"], payload["truncated"] = _bounded_details(_details(view, result, delete), args.limit)
     return payload
 
 
@@ -182,13 +211,15 @@ def run(args, cancel):
         if args.progress:
             _emit({"event": phase, **values}, sys.stderr)
 
-    path = args.config[0]
-    config = None if path == "-" else Path(path).resolve()
+    def on_transfer(event):
+        progress("transfer", done=event.done, total=event.total, status=event.outcome.status)
+
     try:
-        data = config.read_bytes() if config else sys.stdin.buffer.read()
-        task = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_object, parse_constant=_invalid_constant)
-    except (OSError, ValueError, RecursionError) as error:
+        task, config = _load_config(args.config[0])
+    except (OSError, ValueError, RuntimeError) as error:
         return _error("invalid", "invalid_config", error)
+    # Once reads are complete, cancel cooperatively at safe points in the engine.
+    signal.signal(signal.SIGINT, lambda *_: cancel.set())
     options = task_options(task, config)
     confirm = options.delete_source or options.rules.cleanup_empty or options.conflict is ConflictPolicy.OVERWRITE
     if args.execute and confirm and not args.confirm:
@@ -197,7 +228,7 @@ def run(args, cancel):
     progress("scan")
     inventory, destination = scan(engine, options, None, cancel)
     progress("plan", scanned=len(inventory.result.files))
-    view = build_preview(engine, options, inventory, destination, cancel)
+    view = build_preview(engine, options, inventory, destination, cancel, desktop=False)
     plan_id = _plan_id(task, view, cancel)
     check_cancel(cancel)
     result = None
@@ -209,8 +240,7 @@ def run(args, cancel):
             result = engine.execute(
                 view.plan, delete_source=options.delete_source, conflict=options.conflict,
                 cancel_event=cancel, save_report=False,
-                progress=lambda event: progress("transfer", done=event.done, total=event.total,
-                                                status=event.outcome.status),
+                progress=on_transfer if args.progress else None,
             )
         except OrganizerError as error:
             return _error("failed", "execution_failed", error)
@@ -219,7 +249,8 @@ def run(args, cancel):
 
 def main(argv):
     cancel = threading.Event()
-    previous = signal.signal(signal.SIGINT, lambda *_: cancel.set())
+    # A flag alone cannot interrupt a blocking read on an open Unix pipe.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         try:
             args = arguments(argv)

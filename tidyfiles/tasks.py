@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from . import __version__
@@ -14,6 +15,9 @@ from .rules import DUPLICATES, Rules
 
 VERSION = 1
 EXIT_CODES = {"ok": 0, "failed": 1, "invalid": 2, "partial": 3, "cancelled": 130}
+MAX_DETAIL_BYTES = 256 * 1024
+MAX_DETAIL_ROWS = 1000
+MAX_ISSUES = 10
 EXAMPLE = {"version": VERSION, "sources": ["."], "destination": "整理结果", "recursive": False}
 TEXT = {"type": "string", "minLength": 1}
 FLAG = {"type": "boolean", "default": False}
@@ -102,6 +106,7 @@ def task_options(task: dict, config_path: Path | None = None) -> Options:
 def capabilities():
     tar = bool(find_bsdtar())
     seven_zip, formats = find_7zip()
+    python = "python" if os.name == "nt" else "python3"
     return {
         "app_version": __version__, "operations": ["organize"], "schema": SCHEMA, "example": EXAMPLE,
         "types": {c.key: {"folder": c.folder, "extensions": sorted(c.extensions)} for c in CATEGORIES},
@@ -111,10 +116,11 @@ def capabilities():
             "bsdtar": {"available": bool(tar and seven_zip), "bsdtar": tar, "seven_zip": bool(seven_zip),
                        "decoders": sorted(formats)},
         },
-        "run": "python -m tidyfiles run --config - --json [--preview | --execute] "
+        "run": f"{python} -m tidyfiles run --config - --json [--preview | --execute] "
                "[--confirm PLAN_ID] [--details] [--limit N] [--progress]",
         "defaults": "Preview, copy, skip conflicts, summary only. Relative paths use the working directory.",
         "confirmation": "For delete_source, cleanup_empty or overwrite, preview first. "
                         "Pass the resulting plan_id to --execute --confirm. Re-preview if stale.",
+        "limits": {"detail_rows": MAX_DETAIL_ROWS, "detail_bytes": MAX_DETAIL_BYTES, "issues": MAX_ISSUES},
         "exit_codes": EXIT_CODES,
     }

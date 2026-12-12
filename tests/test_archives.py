@@ -253,7 +253,7 @@ class ArchiveTransferTests(unittest.TestCase):
             archive.writestr("./sub/说明.txt", b"collision")
         result = self.execute(delete_source=True)
         self.assertEqual(result.failed, len(self.plan().files))
-        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertFalse(self.out.exists())
         self.assertFalse((self.src / "outside").exists())
 
     def test_truncated_compressed_tar_keeps_source(self):
@@ -262,7 +262,7 @@ class ArchiveTransferTests(unittest.TestCase):
         result = self.execute(delete_source=True)
         self.assertEqual(result.failed, 1, result.outcomes)
         self.assertTrue(src.exists())
-        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertFalse(self.out.exists())
 
     def test_archive_conflicts_preserve_previous_folder(self):
         source = self.zip("release.1.zip")
