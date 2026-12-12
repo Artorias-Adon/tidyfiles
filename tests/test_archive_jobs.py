@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -223,6 +224,15 @@ class ArchiveJobs(unittest.TestCase):
         task = {**self.options, "operation": "archive_test", "archives": {"depth": 2}}
         verified = self.cli(task, "--execute", private=PRIVATE)
         self.assertEqual(verified["summary"]["verified"], 1)
+
+    def test_queue_private_input_never_persisted_in_recovery_receipts(self):
+        self.source.write_bytes(ENCRYPTED)
+        queue = dict(version=1, operation="queue", tasks=[self.extract])
+        with patch.dict(os.environ, HOME=str(self.root), APPDATA=str(self.root), XDG_DATA_HOME=str(self.root)):
+            from tidyfiles.history import recent
+            result = self.cli(queue, "--execute", "--progress", private=PRIVATE+b"\n")
+            self.assertEqual(result["summary"]["written"], 1)
+            self.assertNotIn(PRIVATE, recent()[0].read_bytes())
 
     def test_compress_per_folder_merge_conflict_and_retry_excludes_nested_output(self):
         for name in ("A", "B"):

@@ -63,6 +63,10 @@ def reports_dir() -> Path:
     return data_dir() / "reports"
 
 
+def history_dir() -> Path:
+    return data_dir().resolve() / "history"
+
+
 def settings_path() -> Path:
     return data_dir() / "settings.json"
 

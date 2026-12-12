@@ -8,6 +8,7 @@ top of the same tested functions.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -27,7 +28,7 @@ from .archives import (
     check_cancel, extract_archive, inspect_archive,
 )
 from .categories import CATEGORIES, CATEGORY_BY_KEY, Category, category_for
-from .paths import reports_dir, reservation_key, resolve_path
+from .paths import history_dir, reports_dir, reservation_key, resolve_path
 from .rules import Rules, duplicates, split_name
 
 
@@ -210,6 +211,7 @@ class MemberOutcome:
     target: Path
     status: str
     message: str = ""
+    sha256: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +225,9 @@ class FileOutcome:
     members: tuple[MemberOutcome, ...] = ()
     deleted: bool = False
     written: int = 0
+    sha256: str = ""
+    overwritten: bool = False
+    target_stamp: tuple[int, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -249,6 +254,7 @@ class ExecutionResult:
     finished_at: str = ""
     removed_dirs: tuple[Path, ...] = ()
     cleanup_issues: tuple[ScanIssue, ...] = ()
+    run_id: str = ""
 
     @property
     def copied(self) -> int:
@@ -333,7 +339,10 @@ class Organizer:
         if not source_path.is_dir():
             raise OrganizerError(f"源路径不是文件夹：{source_path}")
 
-        excluded = {resolve_path(item) for item in exclude}
+        private = history_dir()
+        if _private_path(source_path, private):
+            raise OrganizerError("不能整理本机执行记录目录")
+        excluded = {resolve_path(item) for item in exclude} | {private}
         files: list[FileEntry] = []
         directories: list[Path] = []
         issues: list[ScanIssue] = []
@@ -349,7 +358,7 @@ class Organizer:
                 break
             if directory != source_path:
                 resolved = resolve_path(directory)
-                if resolved in excluded or resolved != directory:
+                if resolved in excluded or resolved != directory or reservation_key(resolved) == reservation_key(private):
                     continue
             children = []
             try:
@@ -509,6 +518,7 @@ class Organizer:
         save_report: bool = True,
         password: bytes | None = None,
         reports_directory: str | os.PathLike[str] | None = None,
+        journal=None,
     ) -> ExecutionResult:
         """Execute a plan. Only delete_source=True authorizes source removal."""
 
@@ -555,6 +565,8 @@ class Organizer:
             members: list[MemberOutcome] = []
             deleted = False
             written = 0
+            resolution = digest = ""
+            target_stamp = ()
             try:
                 before = source.lstat()
                 item.entry.check_stat(before)
@@ -563,10 +575,13 @@ class Organizer:
                 if source.resolve() != source:
                     raise OSError("源文件已改变或包含链接")
                 if item.archive:
+                    if operation is Operation.MOVE and item.outputs and source not in plan.retain:
+                        digest = file_hash(source, cancel_event)
                     status, message, complete = _transfer_archive(item, conflict, targets, cancel_event, members,
-                                                                 password)
+                                                                 password, journal)
                 else:
-                    target, resolution = _transfer_output(item, item.outputs[0], source, conflict, targets, cancel_event)
+                    target, resolution, digest = _transfer_output(
+                        item, item.outputs[0], source, conflict, targets, cancel_event)
                     complete = resolution not in {"skip", "in_place"}
                     written = int(complete)
                     status = "copied" if complete else "skipped"
@@ -577,11 +592,26 @@ class Organizer:
                     message += " 预览时未计划删除，已保留原包。" if item.archive else " 预览时未计划删除，已保留原件。"
                 elif operation is Operation.MOVE and complete:
                     check_cancel(cancel_event)
-                    after = source.lstat()
-                    if (not os.path.samestat(before, after) or before.st_size != after.st_size
-                            or before.st_mtime_ns != after.st_mtime_ns or source.resolve() != source):
-                        raise OSError("目标已写入，源文件发生变化，已保留原件")
+                    if digest != file_hash(source, cancel_event):
+                        raise OSError("源文件内容发生变化，已保留原件")
+                    if item.archive:
+                        checked = [(m.target, verify_hash(m.target, m.sha256, cancel_event)) for m in members]
+                    else:
+                        target_stamp = verify_hash(target, digest, cancel_event)
+                        checked = [(target, target_stamp)]
+                    if journal:
+                        journal.intent(source, target, digest, target_stamp, resolution == "overwrite")
                     check_cancel(cancel_event)
+                    for path, expected in checked:
+                        check_cancel(cancel_event)
+                        if stamp(path.lstat()) != expected or path.resolve() != path:
+                            raise OSError("目标文件发生变化，已保留原件")
+                    # Never wait at a pause gate between the final identity check and unlink.
+                    check_cancel(cancel_event)
+                    if stamp(before) != stamp(source.lstat()) or source.resolve() != source:
+                        raise OSError("目标已写入，源文件发生变化，已保留原件")
+                    if target_stamp and stamp(target.lstat()) != target_stamp:
+                        raise OSError("目标文件发生变化，已保留原件")
                     try:
                         source.unlink()
                         deleted = True
@@ -604,8 +634,11 @@ class Organizer:
                        if result.status == "extracted") if item.archive else item.entry.size
             if item.archive:
                 written = sum(member.status == "extracted" for member in members)
-            outcome = FileOutcome(source, target, category, size, status, message, tuple(members), deleted, written)
+            outcome = FileOutcome(source, target, category, size, status, message, tuple(members), deleted,
+                                  written, digest, resolution == "overwrite", target_stamp)
             outcomes.append(outcome)
+            if journal:
+                journal.outcome(outcome)
             self._notify(progress, index + 1, total, outcome)
             if cancelled:
                 break
@@ -628,6 +661,10 @@ class Organizer:
                     removed.append(directory)
                 except (OSError, RuntimeError) as exc:
                     issues.append(ScanIssue(directory, _friendly_error(exc)))
+                if journal:
+                    done = bool(removed and removed[-1] == directory)
+                    journal.append("directory", source=str(directory), status="removed" if done else "failed",
+                                   message="" if done else issues[-1].message)
         finished_at = datetime.now().astimezone().isoformat(timespec="seconds")
         result = ExecutionResult(
             operation=operation,
@@ -639,6 +676,7 @@ class Organizer:
             finished_at=finished_at,
             removed_dirs=tuple(removed),
             cleanup_issues=tuple(issues),
+            run_id=journal.run_id if journal else "",
         )
 
         if save_report:
@@ -678,6 +716,7 @@ class Organizer:
         payload = {
             "app": "TidyFiles",
             "report_version": 1,
+            "run_id": result.run_id,
             "started_at": result.started_at,
             "finished_at": result.finished_at,
             "source": str(plan.source),
@@ -711,9 +750,12 @@ class Organizer:
                     "status": item.status,
                     "deleted": item.deleted,
                     "written": item.written,
+                    "sha256": item.sha256 or None,
+                    "overwritten": item.overwritten,
                     "message": item.message,
                     "members": [{"member": str(member.member), "target": str(member.target),
-                                 "status": member.status, "message": member.message} for member in item.members],
+                                 "status": member.status, "message": member.message,
+                                 "sha256": member.sha256 or None} for member in item.members],
                 }
                 for item in result.outcomes
             ],
@@ -733,6 +775,31 @@ class Organizer:
 
 def stamp(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def file_hash(path: Path, cancel=None) -> str:
+    """Hash a single stable regular file without trusting a path through a link."""
+    check_cancel(cancel)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.resolve() != path:
+        raise OSError(f"校验对象不是普通文件或路径含链接：{path}")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise OSError("校验对象已被替换")
+        while chunk := stream.read(1024 * 1024):
+            check_cancel(cancel)
+            digest.update(chunk)
+    if stamp(info) != stamp(path.lstat()):
+        raise OSError("校验期间文件发生变化")
+    return digest.hexdigest()
+
+
+def verify_hash(path, expected, cancel=None):
+    before = stamp(path.lstat())
+    if not expected or file_hash(path, cancel) != expected or stamp(path.lstat()) != before:
+        raise OSError(f"SHA-256 内容校验失败：{path}")
+    return before
 
 
 def empty_candidates(scan: ScanResult, destination: Path, deleting: set[Path], cancel) -> tuple[Path, ...]:
@@ -758,12 +825,20 @@ def empty_candidates(scan: ScanResult, destination: Path, deleting: set[Path], c
     return tuple(candidates)
 
 
+def _private_path(path, private):
+    key = reservation_key(private)
+    return reservation_key(path) == key or reservation_key(path).startswith(key + os.sep)
+
+
 def _check_directory(directory: Path) -> bool:
     """Validate the output parent, returning False if it needs creation."""
     try:
         resolved = directory.resolve()
     except RuntimeError as error:
         raise OSError(f"输出目录包含循环链接：{directory}") from error
+    private = history_dir()
+    if _private_path(resolved, private):
+        raise OSError("不能写入本机执行记录目录")
     if resolved != directory:
         raise OSError(f"输出目录包含链接或已更改：{directory}")
     try:
@@ -779,25 +854,29 @@ def _check_directory(directory: Path) -> bool:
 
 def _transfer_output(
     item: PlannedFile, output: PlannedOutput, source: Path, conflict: ConflictPolicy,
-    targets: _Targets, event: threading.Event | None,
-) -> tuple[Path, str]:
+    targets: _Targets, event: threading.Event | None, staged_digest: str = "",
+) -> tuple[Path, str, str]:
     check_cancel(event)
     directory = output.target.parent
     if not _check_directory(directory):
         directory.mkdir(parents=True, exist_ok=True)
         _check_directory(directory)
     target, resolution = targets.choose(item, output, conflict, event)
+    digest = ""
     if resolution not in {"skip", "in_place"}:
+        digest = staged_digest or file_hash(source, event)
         _atomic_copy(source, target, event, overwrite=resolution == "overwrite",
+                     digest=digest,
                      expected=targets.overwrites.get(target) if targets.overwrites else None,
                      staged_size=output.size if output.member is not None else None)
         targets.reserve(target)
-    return target, resolution
+        verify_hash(target, digest, event)
+    return target, resolution, digest
 
 
 def _transfer_archive(
     item: PlannedFile, conflict: ConflictPolicy, targets: _Targets,
-    event: threading.Event | None, members: list[MemberOutcome], password=None,
+    event: threading.Event | None, members: list[MemberOutcome], password=None, journal=None,
 ) -> tuple[str, str, bool]:
     archive = item.archive
     if archive.error:
@@ -810,15 +889,21 @@ def _transfer_archive(
     with tempfile.TemporaryDirectory(prefix=".tidyfiles-", dir=item.target_dir) as workspace:
         stage = Path(workspace) / "files"
         stage.mkdir()
-        extract_archive(item.entry.source, stage, archive, selected, event, password)
+        digests = {}
+        extract_archive(item.entry.source, stage, archive, selected, event, password, digests)
         for output in item.outputs:
             try:
-                target, resolution = _transfer_output(item, output, stage / output.member, conflict, targets, event)
+                staged = stage / output.member
+                verify_hash(staged, digests.get(staged), event)
+                target, resolution, digest = _transfer_output(
+                    item, output, staged, conflict, targets, event, digests[staged])
             except OSError as error:
                 members.append(MemberOutcome(output.member, output.target, "failed", _friendly_error(error)))
                 raise OSError(f"{output.member} 写入失败：{_friendly_error(error)}") from error
             status = "skipped" if resolution == "skip" else "extracted"
-            members.append(MemberOutcome(output.member, target, status))
+            members.append(MemberOutcome(output.member, target, status, sha256=digest))
+            if journal:
+                journal.member(item.entry.source, members[-1])
         check_cancel(event)
     skipped = sum(member.status == "skipped" for member in members)
     written = len(members) - skipped
@@ -928,6 +1013,7 @@ def _publish(partial: Path, target: Path, overwrite: bool) -> None:
 def _atomic_copy(
     source: Path, target: Path, cancel_event: threading.Event | None, *,
     overwrite: bool, staged_size: int | None = None, expected: tuple[int, ...] | None = None,
+    digest: str = "",
 ) -> None:
     """Publish a verified staged member, or copy ordinary sources beside the target first."""
 
@@ -954,6 +1040,8 @@ def _atomic_copy(
     partial = Path(temporary)
     try:
         shutil.copy2(source, partial)
+        if digest:
+            verify_hash(partial, digest, cancel_event)
         publish(partial)
     except BaseException:
         try:

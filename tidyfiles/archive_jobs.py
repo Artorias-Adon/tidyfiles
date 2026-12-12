@@ -60,7 +60,7 @@ class Batch:
 
 
 def prepare(engine, options, operation, cancel, *, verify=False, password=None,
-            mode="per_folder", name="合并.zip"):
+            mode="per_folder", name="合并.zip", reserved=()):
     roots = tuple(dict.fromkeys(resolve_path(path) for path in (options.source, *options.extra_sources)))
     destination = resolve_path(options.destination) if options.destination else None
     if destination:
@@ -89,7 +89,7 @@ def prepare(engine, options, operation, cancel, *, verify=False, password=None,
     if scan.issues:
         return Batch((), scan.issues, len(scan.files), destination)
     groups = _groups(scan, roots, destination, mode, options.archives.ignore_junk, cancel)
-    targets = _Targets((*scan.protected_sources, *excluded))
+    targets = _Targets((*scan.protected_sources, *excluded, *reserved))
     jobs = []
     for source, members in groups.items():
         check_cancel(cancel)
@@ -190,7 +190,7 @@ def _pack(job, cancel):
         _publish(partial, target, overwrite=False)
 
 
-def compress(batch, cancel, progress=None):
+def compress(batch, cancel, progress=None, receipt=None):
     results = []
     for job in batch.jobs:
         check_cancel(cancel)
@@ -201,6 +201,9 @@ def compress(batch, cancel, progress=None):
             except (OSError, RuntimeError, zipfile.LargeZipFile) as error:
                 job = replace(job, status="failed", error=str(error))
         results.append(job)
+        if receipt:
+            receipt.append("source", source=str(job.source), target=str(job.target),
+                           status=job.status, message=job.error)
         if progress:
             progress("transfer", done=len(results), total=len(batch.jobs), status=job.status)
     return replace(batch, jobs=tuple(results))

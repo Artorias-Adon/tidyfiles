@@ -10,6 +10,8 @@ from pathlib import Path
 from . import __version__
 from .archives import TOOL_LABELS
 from .categories import CATEGORIES, resolve_category
+from .history import journal
+from .recovery import snapshot
 from .organizer import (
     ConflictPolicy,
     Organizer,
@@ -200,12 +202,19 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\n重复文件：{conflict.label}（{conflict.description}）")
     print(f"正在整理 {len(plan.files)} 个文件…")
     try:
-        result = organizer.execute(
-            plan,
-            delete_source=args.delete_source,
-            conflict=conflict,
-        )
-    except OrganizerError as error:
+        task = dict(version=1, sources=[str(plan.source)], destination=str(plan.destination),
+                    recursive=not args.no_recursive, flat=args.flat, extract=args.extract,
+                    conflict=args.conflict, delete_source=args.delete_source)
+        if args.extract:
+            task["archive_tool"] = args.archive_tool
+        if selected and (not args.flat or args.extract):
+            task["types"] = sorted(selected)
+        with journal(create=True) as receipt:
+            receipt.start([snapshot(task, plan=plan)])
+            result = organizer.execute(plan, delete_source=args.delete_source, conflict=conflict, journal=receipt)
+            receipt.append("task", status="failed" if result.failed else "ok", sync=True)
+            print(f"本机记录编号：{receipt.run_id}")
+    except (OrganizerError, OSError, ValueError) as error:
         print(f"错误：{error}", file=sys.stderr)
         return 2
 

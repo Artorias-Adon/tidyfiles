@@ -126,6 +126,7 @@ class WindowTests(Fixtures):
         from tidyfiles import gui
 
         for target, value in (("tidyfiles.gui.load_settings", dict(DEFAULT_SETTINGS)),
+                              ("tidyfiles.paths.data_dir", self.base / "data"),
                               ("tidyfiles.gui.save_settings", True),
                               ("tidyfiles.gui.messagebox.askokcancel", True),
                               ("tidyfiles.gui.messagebox.showinfo", None),
@@ -157,6 +158,57 @@ class WindowTests(Fixtures):
             if time.monotonic() > deadline:
                 self.fail(app.status_detail)
             time.sleep(.01)
+
+    def test_queue_editor_safe_reload_preview_execution_and_history(self):
+        app = self.app
+        path = self.source / "资料.txt"
+        path.write_bytes(b"hello")
+        self.wait()
+        app.queue_btn.invoke()
+        dialog = app.queue_dialog
+        self.addCleanup(lambda: app.queue_dialog and app.queue_dialog.close())
+        self.assertFalse(dialog.preview_btn.enabled)
+        self.assertFalse(dialog.run_btn.enabled)
+        app.delete_var.set(True)
+        dialog.add_btn.invoke()
+        self.wait()
+        self.assertTrue(app.tasks[0]["delete_source"])
+        plan = self.source / "方案.json"
+        with patch("tidyfiles.queue_ui.filedialog.asksaveasfilename", return_value=str(plan)):
+            dialog.save()
+        self.assertNotIn("delete_source", json.loads(plan.read_bytes()))
+        plan.write_text(json.dumps(dict(app.tasks[0], cleanup_empty=True)), encoding="utf-8")
+        with patch("tidyfiles.queue_ui.filedialog.askopenfilename", return_value=str(plan)):
+            dialog.load()
+        self.wait()
+        self.assertFalse(app.delete_var.get())
+        self.assertFalse(app.tasks[0].get("delete_source") or app.tasks[0].get("cleanup_empty"))
+        dialog.edit_btn.invoke()
+        self.wait()
+        self.assertEqual(len(app.preview.files), 1)
+        app.queue_btn.invoke()
+        self.wait()
+        dialog = app.queue_dialog
+        dialog.update_btn.invoke()
+        self.wait()
+        dialog.preview_btn.invoke()
+        self.wait(lambda: not dialog.busy)
+        self.assertTrue(dialog.run_btn.enabled, dialog.result)
+        self.assertFalse(self.output.exists())
+        dialog.run_btn.invoke()
+        self.wait(lambda: not app.scanning and not dialog.busy)
+        self.assertEqual(dialog.result["summary"]["written"], 1)
+        self.assertTrue(path.exists())
+        dialog.tabs[1].invoke()
+        self.wait(lambda: not dialog.busy and dialog.result is not None)
+        self.assertEqual(dialog.result["summary"]["completed"], 1)
+        self.assertFalse(dialog.undo.enabled or dialog.retry.enabled)
+        plan.write_text(json.dumps({"app": "TidyFiles", "report_version": 1, "files": [
+            dict(source="legacy", target="old", status="moved")]}), encoding="utf-8")
+        with patch("tidyfiles.queue_ui.filedialog.askopenfilename", return_value=str(plan)):
+            dialog.old_report()
+        self.assertIn("legacy", dialog.info.get("1.0", "end"))
+        self.assertFalse(dialog.undo.enabled or dialog.retry.enabled or dialog.run_btn.enabled)
 
     def test_archive_browser_selection_search_and_detection(self):
         self.package("A.zip", partial=True)

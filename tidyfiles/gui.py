@@ -23,9 +23,12 @@ from .archives import ArchiveOptions, TOOL_LABELS, TransferCancelled, find_7zip,
 from .archive_ui import ArchiveDialog
 from .categories import CATEGORIES
 from .gui_preview import FileRow, Inventory, Options, Preview, build_preview, scan
+from .history import journal
 from .organizer import ConflictPolicy, ExecutionResult, Operation, Organizer, ProgressEvent
 from .paths import human_size
 from .rules import Rules
+from .recovery import snapshot
+from .tasks import task_from_options, task_options
 from .settings import load_settings, save_settings
 from .widgets import (
     ACCENT, BG, BORDER, CARD, DANGER, FIELD, MUTED, SOFT, SUCCESS, TEXT, WARNING,
@@ -58,6 +61,8 @@ class TidyFilesApp:
         self.seven_zip = ""
         self.archives = ArchiveOptions()
         self.archive_dialog = self.password = None
+        self.queue_dialog = self.scheme_path = self.edit_index = None
+        self.tasks = []
         self.conflict_label_var = tk.StringVar(value=ConflictPolicy(settings["conflict"]).label)
         self.category_vars = {
             c.key: tk.BooleanVar(value=c.key in settings["selected_categories"]) for c in CATEGORIES
@@ -161,6 +166,9 @@ class TidyFilesApp:
         self.advanced_btn = Button(bar, p, "多源与高级规则", self._advanced, glyph="settings",
                                    kind="secondary", width=156, height=34, font="label")
         self.advanced_btn.pack(side="left", padx=p(18))
+        self.queue_btn = Button(bar, p, "方案与队列", self._queue_dialog,
+                                kind="secondary", width=124, height=34, font="label")
+        self.queue_btn.pack(side="left")
         Button(bar, p, "GitHub", lambda: webbrowser.open(REPO_URL),
                glyph="external").pack(side="right")
         self._label(bar, f"v{__version__}    ·    GPLv3+", color=MUTED).pack(side="right", padx=p(16))
@@ -676,6 +684,34 @@ class TidyFilesApp:
             self.source_entry.focus_set()
             self._status(WARNING, "请先选择源文件夹", "选好源文件夹后可浏览压缩包、检测或压缩")
 
+    def _queue_dialog(self):
+        if not self.busy:
+            from .queue_ui import QueueDialog
+            if self.queue_dialog:
+                self.queue_dialog.lift()
+            else:
+                self.queue_dialog = QueueDialog(self)
+
+    def _edit_task(self, index):
+        options = task_options(self.tasks[index])
+        self.edit_index = index
+        self.source_var.set(options.source)
+        self.destination_var.set(options.destination)
+        self.extra_sources, self.rules = options.extra_sources, replace(options.rules, cleanup_empty=False)
+        self.recursive_var.set(options.recursive)
+        self.categorize_var.set(options.categorized)
+        self.conflict_label_var.set(options.conflict.label)
+        for key, var in self.category_vars.items():
+            var.set(key in options.selected)
+        self.archives = options.archives
+        self.extract_var.set(options.extract)
+        self.tool_label.set(TOOL_LABELS[options.tool])
+        self.delete_var.set(False)
+        self.password = None
+        self.queue_btn.update_style(text=f"更新任务 {index + 1}")
+        self._rules_changed()
+        self._on_archive_changed()
+
     def _on_archive_changed(self):
         if not self.extract_var.get() or self.tool_label.get() == TOOL_LABELS["bsdtar"]:
             self.password = None
@@ -744,6 +780,7 @@ class TidyFilesApp:
             frozenset(key for key, var in self.category_vars.items() if var.get()),
             POLICIES[self.conflict_label_var.get()],
             self.extra_sources, self.rules, self.delete_var.get(), filter_flat=True, archives=self.archives,
+            config_path=self.scheme_path,
         )
 
     def _update_controls(self):
@@ -751,7 +788,7 @@ class TidyFilesApp:
         extracting = self.extract_var.get()
         for widget in (self.source_browse, self.destination_browse, self.recursive_check,
                        self.extract_check, self.categorize_toggle, self.delete_check, self.advanced_btn,
-                       self.clear_btn, self.edit_btn, self.archive_btn):
+                       self.clear_btn, self.edit_btn, self.archive_btn, self.queue_btn):
             widget.update_style(enabled=enabled)
         for entry in (self.source_entry, self.destination_entry):
             entry.configure(state="normal" if enabled else "disabled")
@@ -955,13 +992,19 @@ class TidyFilesApp:
         self._status(ACCENT, f"正在整理  0 / {total:,}", "按 Esc 可取消，已写入的文件会保留")
         messages, organizer = self.worker_queue, self.organizer
         password = self.password
+        options = self._options()
         progress = self.latest_progress
         progress.clear()
 
         def work():
             try:
-                result = organizer.execute(preview.plan, delete_source=delete, conflict=preview.conflict,
-                                           progress=progress.append, cancel_event=cancel, password=password)
+                with journal(create=True) as receipt:
+                    receipt.start([snapshot(task_from_options(options), preview)])
+                    result = organizer.execute(preview.plan, delete_source=delete, conflict=preview.conflict,
+                                               progress=progress.append, cancel_event=cancel,
+                                               password=password, journal=receipt)
+                    receipt.append("task", status="cancelled" if result.cancelled else
+                                   "failed" if result.failed else "ok", sync=True)
                 messages.put(("done", result, summarize(result)))
             except Exception as error:
                 messages.put(("failed", str(error)))
@@ -1050,6 +1093,10 @@ class TidyFilesApp:
             messagebox.showerror("无法打开", str(error), parent=self.root)
 
     def _on_close(self):
+        if self.queue_dialog:
+            self.queue_dialog.close()
+            if self.queue_dialog:
+                return
         if self.archive_dialog:
             self.archive_dialog.close()
             if self.archive_dialog:
@@ -1095,6 +1142,8 @@ def summarize(result: ExecutionResult):
     elif result.report_error:
         color, title = WARNING, "整理完成，记录保存失败"
     lines = [summary, "", f"输出文件夹\n{result.destination}"]
+    if result.run_id:
+        lines.extend(["", "已校验写入内容，可在「方案与队列 → 执行记录」查看详情。"])
     if result.removed_dirs or result.cleanup_issues:
         lines.extend(["", f"已清理 {len(result.removed_dirs)} 个空目录，未清理 {len(result.cleanup_issues)} 个。"])
     if result.report_path:

@@ -531,6 +531,12 @@ class UtilityTests(unittest.TestCase):
 
 
 class CliScanTests(OrganizerTestCase):
+    def setUp(self):
+        super().setUp()
+        data = patch("tidyfiles.paths.data_dir", return_value=self.root / "data")
+        data.start()
+        self.addCleanup(data.stop)
+
     def test_nested_output_is_excluded_on_repeat_runs(self) -> None:
         for case in ["default", "custom"]:
             with self.subTest(case=case):

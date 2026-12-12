@@ -187,7 +187,8 @@ def _desktop_skips(preview: Preview, inventory: Inventory) -> dict[Path, list[Pa
 
 
 def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
-                  destination: Path, cancel: Event, *, desktop: bool = True, password=None) -> Preview:
+                  destination: Path, cancel: Event, *, desktop: bool = True, password=None,
+                  recovery=None, reserved=()) -> Preview:
     """Resolve one shared plan. Agent runs can omit display-only rows and duplicate groups."""
     plan = organizer.build_plan(
         inventory.result, destination, categorized=options.categorized,
@@ -198,6 +199,10 @@ def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
     )
     if options.config_path:
         plan = replace(plan, protected_sources=plan.protected_sources | {options.config_path})
+    if reserved:
+        plan = replace(plan, protected_sources=plan.protected_sources.union(reserved))
+    if recovery is not None:
+        plan = recovery(plan)
     preview = Preview(plan, options.conflict)
     groups = _desktop_skips(preview, inventory) if desktop else {}
 

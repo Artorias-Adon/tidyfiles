@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -194,10 +195,11 @@ def _member_path(root: Path, name: str, directory: bool) -> Path:
     return root.joinpath(*path.parts)
 
 
-def _write_file(stream, target: Path | None, size: int, event: threading.Event | None) -> None:
+def _write_file(stream, target: Path | None, size: int, event: threading.Event | None) -> str:
     """With no target, still drain and verify the complete payload."""
     if target is not None:
         target.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
     with target.open("xb") if target else open(os.devnull, "wb") as output:
         written = 0
         while True:
@@ -207,9 +209,11 @@ def _write_file(stream, target: Path | None, size: int, event: threading.Event |
                 break
             if written + len(data) > size:
                 raise ArchiveError("包内文件超过声明长度")
+            digest.update(data)
             written += output.write(data)
         if written != size:
             raise ArchiveError("包内文件长度不符")
+    return digest.hexdigest()
 
 
 class _Inventory:
@@ -252,7 +256,7 @@ class _Inventory:
 
 
 def _read_builtin(source, backend, stage=None, selected=(), event=None, password=None,
-                  verify=False, budget=None):
+                  verify=False, budget=None, digests=None):
     inventory = _Inventory(budget)
     if backend == "ZIP":
         with zipfile.ZipFile(source) as archive:
@@ -276,14 +280,16 @@ def _read_builtin(source, backend, stage=None, selected=(), event=None, password
                         with archive.open(info, pwd=password if encrypted else None) as stream:
                             if verify or path in selected:
                                 target = stage / path if path in selected else None
-                                _write_file(stream, target, info.file_size, event)
+                                digest = _write_file(stream, target, info.file_size, event)
+                                if digests is not None and target is not None:
+                                    digests[target] = digest
                     except (RuntimeError, zipfile.BadZipFile, zlib.error):
                         if encrypted:
                             raise ArchiveError("ZIP 密码错误或加密数据损坏", "decryption_failed") from None
                         raise
     else:
         with tarfile.open(source, "r:*") as archive:
-            _read_tar_entries(archive, inventory, stage, selected, event, verify)
+            _read_tar_entries(archive, inventory, stage, selected, event, verify, digests)
             archive.fileobj.seek(archive.offset)
             if archive.fileobj.read(1024) != bytes(1024):
                 raise ArchiveError("TAR 结束标记缺失或包已损坏", "damaged_archive")
@@ -298,7 +304,7 @@ def _read_builtin(source, backend, stage=None, selected=(), event=None, password
     return inventory.manifest()
 
 
-def _read_tar_entries(archive, inventory, stage, selected, event, verify=False):
+def _read_tar_entries(archive, inventory, stage, selected, event, verify=False, digests=None):
     for info in archive:
         check_cancel(event)
         if not (info.isdir() and info.size == 0 or info.type in (tarfile.REGTYPE, tarfile.AREGTYPE)):
@@ -306,7 +312,10 @@ def _read_tar_entries(archive, inventory, stage, selected, event, verify=False):
         path = inventory.add(info.name, info.size, info.isdir())
         if not info.isdir() and (verify or path in selected):
             with archive.extractfile(info) as stream:
-                _write_file(stream, stage / path if path in selected else None, info.size, event)
+                target = stage / path if path in selected else None
+                digest = _write_file(stream, target, info.size, event)
+                if digests is not None and target is not None:
+                    digests[target] = digest
 
 
 def _external_error(detail):
@@ -463,7 +472,7 @@ def _check_signature(source):
         raise ArchiveError("压缩包损坏或格式与扩展名不符", "damaged_archive")
 
 
-def _stage_external(source, stage, verifier, selected, event):
+def _stage_external(source, stage, verifier, selected, event, digests=None):
     tool = find_bsdtar()
     if not tool:
         raise ArchiveError("未找到 bsdtar", "backend_unavailable")
@@ -484,7 +493,7 @@ def _stage_external(source, stage, verifier, selected, event):
                 watcher.start()
             try:
                 with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
-                    _read_tar_entries(archive, inventory, stage, selected, event)
+                    _read_tar_entries(archive, inventory, stage, selected, event, digests=digests)
                 while process.stdout.read(_CHUNK):
                     check_cancel(event)
                 process.wait()
@@ -503,7 +512,7 @@ def _stage_external(source, stage, verifier, selected, event):
 
 
 def extract_archive(source: Path, stage: Path, action: ArchiveAction, selected: set[Path],
-                    event, password=None) -> None:
+                    event, password=None, digests=None) -> None:
     """Stage selected payloads. Reconcile the entire manifest before publication."""
     try:
         check_cancel(event)
@@ -521,9 +530,10 @@ def extract_archive(source: Path, stage: Path, action: ArchiveAction, selected: 
                 else:
                     direct.add(path)
         if original.verifier:
-            members, empty_dirs = _stage_external(source, stage, original.verifier, direct, event)
+            members, empty_dirs = _stage_external(source, stage, original.verifier, direct, event, digests)
         else:
-            members, empty_dirs = _read_builtin(source, original.backend, stage, direct, event, password)
+            members, empty_dirs = _read_builtin(source, original.backend, stage, direct, event, password,
+                                               digests=digests)
         if empty_dirs != original.empty_dirs or (members != original.members and set(members) != set(original.members)):
             raise ArchiveError("包内清单已改变，请重新扫描")
         for path, child in action.children:
@@ -533,7 +543,7 @@ def extract_archive(source: Path, stage: Path, action: ArchiveAction, selected: 
                 container = Path(temp) / path.name
                 (stage / path).rename(container)
                 (stage / path).mkdir()
-                extract_archive(container, stage / path, child, inside[path], event, password)
+                extract_archive(container, stage / path, child, inside[path], event, password, digests)
     except TransferCancelled:
         raise
     except Exception as error:

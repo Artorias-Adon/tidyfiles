@@ -1,6 +1,6 @@
 # TidyFiles 本地 JSON 任务协议 v1
 
-适合从 Agent、脚本或其他进程调用。Python 3.10+ 标准库即可运行，不导入 Tk，不弹窗、不等待确认输入、不启动服务。每次调用处理一个任务并退出。GUI 和 JSON 共用扫描、筛选、冲突规划、执行与清理逻辑。
+适合从 Agent、脚本或其他进程调用。Python 3.10+ 标准库即可运行，不导入 Tk，不弹窗、不等待确认输入、不启动服务。每次调用处理一个任务或一组有序任务，完成后退出。GUI 和 JSON 共用扫描、筛选、冲突规划、执行与清理逻辑。
 
 ## 先查能力，再预览
 
@@ -10,7 +10,7 @@ python -m tidyfiles run --config task.json --json --preview --details
 python -m tidyfiles run --config task.json --json --execute
 ```
 
-第一条命令返回协议 `version`、软件 `app_version`、`operations`、字段结构 `schema`、分类及扩展名 `types`、本机解压后端 `backends`、输出上限 `limits`、`exit_codes` 和最小任务 `example`。后端探测取决于本进程的 PATH 和本机安装，列出的解码器不保证每个包都能成功读取。
+第一条命令返回协议 `version`、软件 `app_version`、`operations`、单任务结构 `schema`、队列结构 `queue_schema`、记录结构 `record_schema`、恢复用法 `recovery`、分类及扩展名 `types`、本机解压后端 `backends`、输出上限 `limits`、`exit_codes` 和最小任务 `example`。后端探测取决于本进程的 PATH 和本机安装，列出的解码器不保证每个包都能成功读取。
 
 把以下内容保存为 UTF-8 的 `task.json` 即可预览当前工作目录第一层。配置文件本身会从扫描中排除。执行会把选中的文件复制到当前目录的「整理结果」下。
 
@@ -161,7 +161,7 @@ def run_private(task_file, password_bytes):
 
 默认 `per_folder` 为每个一级子文件夹分别创建 ZIP，根目录散文件不入包。`per_source` 为每个来源创建 ZIP。`merged` 将全部来源打入一包，默认文件名为「合并.zip」，多来源使用不同的顶层目录。源目录不能互相包含。压缩始终递归，保留相对路径和空目录，排除输出和配置文件。只支持 `archives.ignore_junk` 及 `conflict` 的 `skip`（默认）或 `rename`。不接收删除、覆盖、重命名规则等整理参数。每个 ZIP 使用相同的大小和项数上限。遇到扫描异常不生成不完整的备份。预览的 `archive` 行列出 ZIP 目标，`input` 行列出包内文件。执行成功的 ZIP 数量见 `summary.written`。
 
-## 字段约定
+## 单任务字段约定
 
 任务是一个 JSON 对象。只接受下列字段，未知字段、重复键、错误类型、空路径、空筛选列表和不合法的组合均报错。布尔值使用 `true` 或 `false`，数字字段为整数。可选字段不用时省略，不传 `null`。
 
@@ -169,6 +169,7 @@ def run_private(task_file, password_bytes):
 | --- | --- |
 | `version` | 必填，整数 `1`。协议版本独立于软件版本。 |
 | `operation` | 默认 `organize`。另有 `archive_list`、`archive_test` 和 `compress`。 |
+| `record` | 设为 `true` 后执行会保存本机签名记录，返回 `run_id`。队列、指定 `--run-id` 或预计删除原件时自动保存。 |
 | `sources` | 必填，非空目录路径数组。路径相对调用进程的工作目录解析，支持 `~`。重复路径只扫描一次。递归时父目录覆盖已列出的后代来源，所有显式来源根目录均受保护。 |
 | `destination` | 整理及压缩必填。可以放在来源内，扫描会排除整棵输出目录。不可等于来源或包含来源。 |
 | `archives` / `compression` | 按操作选择适用字段，见上方压缩包任务。 |
@@ -187,9 +188,59 @@ def run_private(task_file, password_bytes):
 | `delete_source` | 默认 `false`。仅成功写入后才删除该源项。仅当整包所有文件均成功导出、无遗漏空目录时才删除原包。 |
 | `cleanup_empty` | 默认 `false`。要求递归。仅尝试清理预览列出的已空或预计搬空的子目录，含原有空目录，保护来源根目录及输出目录。使用非递归的 `rmdir` 从内到外清理。文件转移失败或取消时不再清理。 |
 
+## 有序队列和执行记录
+
+下例保存为 `queue.json`。可在 GUI「方案与队列」中打开，也可使用同一个 JSON 入口。一次调用支持 1–100 项。每项都是完整的 v1 单任务。支持整理、列清单、检测和压缩，不允许嵌套队列或在方案中混入恢复指令。
+
+```json
+{
+  "version": 1,
+  "operation": "queue",
+  "tasks": [
+    {"version": 1, "sources": ["素材"], "destination": "照片", "types": ["images"]},
+    {"version": 1, "sources": ["素材"], "operation": "archive_test"}
+  ]
+}
+```
+
+```console
+python -m tidyfiles run --config queue.json --json --preview --details
+python -m tidyfiles run --config queue.json --json --execute --progress --run-id bf038714f84a4e66b730b1a08a6f356a
+```
+
+- 先校验全队列配置，依序规划输入和目标，为同名输出预留位置，再依序执行。快照只包含开始时已有的输入。依赖上一步新产物时，请分两次调用。配置有误时整批拒绝，单个任务的扫描或执行失败会记入结果，后续任务继续。若任一任务涉及删除、清空目录或覆盖，整批须提交预览返回的 `--confirm PLAN_ID`。
+- `results[]` 逐任务返回 `index`、`operation`、`status`、摘要或错误。索引从 0 起。全队列共用一份分页的 `details`，每行都有 `index`。取消后尚未执行的任务为 `pending`。执行后用 `history` 翻页，避免再次执行。
+- 推荐调用方在每次新工作前生成并保存 `uuid.uuid4().hex`，通过 `--run-id` 传入 32 位小写十六进制编号。首次执行会独占创建记录，同一编号重发返回 `invalid / run_exists`，此时查询原编号。未指定编号时，队列、`record:true` 或预计删除原件的整理任务由程序生成编号，见 `run_id` 和进度事件 `record`。普通单次复制默认不保存签名记录。
+- 可选 `--control FILE` 只在本次进程存活期间读取。提前在输入输出目录外创建短文本文件，写入 `resume`。执行时用 `pause` 暂停、`resume` 继续、`cancel` 取消。命令采用 UTF-8，建议原子替换。读取失败或非法指令触发取消。控制在安全检查点生效，大文件的一次系统复制可能需要等待。进程退出后没有监听器。也可使用 SIGINT。
+- 队列使用私密输入时，传入配置文件和 `--password-stdin`。同一调用中的内置 ZIP 任务共用一行密码。重试需要重新提供密码，记录中不保存密码、可执行路径或命令行。
+
+### 查进度、补写失败项和撤销
+
+以下三行分别是一份独立任务，编号替换为执行结果中的 `run_id`。可用 `--config -` 传入其中一行，也可以各自保存为文件。
+
+```jsonl
+{"version":1,"operation":"history","run_id":"bf038714f84a4e66b730b1a08a6f356a"}
+{"version":1,"operation":"retry","run_id":"bf038714f84a4e66b730b1a08a6f356a"}
+{"version":1,"operation":"undo","run_id":"bf038714f84a4e66b730b1a08a6f356a"}
+```
+
+```console
+python -m tidyfiles run --config history.json --json --details --offset 0
+python -m tidyfiles run --config retry.json --json --preview --details
+python -m tidyfiles run --config retry.json --json --execute --confirm PLAN_ID --progress
+python -m tidyfiles run --config undo.json --json --preview --details
+python -m tidyfiles run --config undo.json --json --execute --confirm PLAN_ID --progress
+```
+
+1. `history` 只读，查询成功表示记录可读。核对 `results`、`summary` 和逐行的 `status`、`written`、`deleted`、`retryable`、`undoable`、`undone`。任务缺少结束记录时为 `unfinished`。源项为 `pending` 时尚未确认完成。`unconfirmed` 表示曾准备清理原件，但进程在记录最终状态前中断，需人工检查两处文件。记录被占用、缺失或签名无效会返回 `invalid_record`。
+2. `retry` 和 `undo` 均需先预览，再将各自的确认值传给执行命令。执行会更新同一编号的记录。不要沿用旧确认值。清理目录失败、源文件删除失败等已写入内容的操作不会自动重删。中断后若原目标已经存在，保留现有文件供核对。
+3. `retry` 对已规划的整理任务只补写未完成项，核对源文件身份，沿用已规划的名字，跳过已提取的成员。禁用删除、覆盖和清理空目录。首轮根本无法扫描的任务会重新规划，压缩和只读检测按未完成的来源重试。先检查新预览。原件已变更或原目标被占用时请核对 `issues`。
+4. `undo` 按相反顺序处理普通移动，包括移动时改名。预览动作有 `restore`、`occupied`、`changed`、`missing`、`unsafe_path`、`irreversible`、`already_undone`。只处理原路径空闲且目标身份和 SHA-256 一致的文件。先恢复并核验原件，再移除移动目标。不会还原覆盖前内容、删除复制品、重建压缩包或单独恢复已清理的空目录。部分冲突时可还原其余文件。
+5. 本机用户数据目录的 `history/` 存放密钥和带 HMAC 签名链的日志，包含路径、规则与结果，未加密。请保护整个目录。仅接受本机记录编号，传统 JSON 报告仅供阅读。密钥遗失后无法用原记录恢复。该机制信任本机用户账户，无法阻止同账户进程同时篡改密钥与文件。跨卷恢复需要足够的剩余空间，避免在执行期间修改相关文件。
+
 ## 确认、重试与取消
 
-默认预览，不改动源文件，不创建目标、设置或整理报告。读取嵌套包时会在系统临时目录暂存内层包，结束、失败或取消时清理。只有 `--execute` 会执行。JSON 不读取 GUI 偏好，执行结果直接返回，不自动另存报告。需要记录时由调用方在源目录外保存结果。
+默认预览，不改动源文件，不创建目标、设置或整理报告。读取嵌套包时会在系统临时目录暂存内层包，结束、失败或取消时清理。只有 `--execute` 会执行。JSON 不读取 GUI 偏好，结果直接返回。JSON 入口不另存传统报告，可按下文启用本机执行记录。
 
 当任务开启 `delete_source`、`cleanup_empty` 或选择 `overwrite`，必须先用**相同配置**预览，检查 `summary`、`issues` 和必要的明细，再提交 `--execute --confirm <plan_id>`。确认值绑定配置、来源、计划目标、冲突和相关文件元数据。计划变更时拒绝执行，返回 `stale_plan`。检查结果后重新预览，避免盲目重试。普通复制也可带确认值。
 
@@ -197,7 +248,7 @@ def run_private(task_file, password_bytes):
 
 ## 输出与退出码
 
-`run` 和 `capabilities` 默认输出 UTF-8 JSON，支持显式 `--json`。标准输出始终只有一份结果。配置接受 UTF-8，兼容 BOM。请提供普通文件，或使用 `--config -` 通过管道或重定向传入一份任务，写完关闭输入端。直接从交互终端读取会返回 `invalid_config`。打开 `--progress` 后，标准错误逐行输出 JSON 事件，`event` 包括 `scan`、`plan`、`execute`、`transfer`，最后一种有 `done`、`total` 和 `status`。进度按源项计算。
+`run` 和 `capabilities` 默认输出 UTF-8 JSON，支持显式 `--json`。标准输出始终只有一份结果。配置接受 UTF-8，兼容 BOM。请提供普通文件，或使用 `--config -` 通过管道或重定向传入一份任务，写完关闭输入端。直接从交互终端读取会返回 `invalid_config`。打开 `--progress` 后，标准错误逐行输出 JSON 事件，`event` 包括 `scan`、`plan`、`execute`、`transfer`，最后一种有 `done`、`total` 和 `status`。进度按源项计算。队列通过 `index`、`tasks`、`task_done` 标识任务进度。还可能收到 `record`、`paused` 和 `resumed`。
 
 | status | 退出码 | 含义 |
 | --- | --- | --- |
@@ -207,8 +258,8 @@ def run_private(task_file, password_bytes):
 | `partial` | 3 | 有可写入或已写入文件，同时存在扫描、清单、转移或清理异常 |
 | `cancelled` | 130 | 扫描、预览或执行被取消 |
 
-- 每次响应都有 `version`、`status`。无法生成结果时，`error.code` 可取 `invalid_arguments`、`invalid_config`、`invalid_task`、`confirmation_required`、`stale_plan`、`execution_failed`、`io_error`、`cancelled`、`internal_error`。不要解析人类可读的 `message`。
+- 每次响应都有 `version`、`status`。无法生成结果时，`error.code` 可取 `invalid_arguments`、`invalid_config`、`invalid_task`、`confirmation_required`、`stale_plan`、`execution_failed`、`io_error`、`cancelled`、`internal_error`、`planning_failed`、`run_exists`、`invalid_record`。不要解析人类可读的 `message`。
 - 预览或执行结果包含 `mode`、`destination`、`plan_id`、`requires_confirmation`、`summary` 和最多 10 条 `issues`。逐项问题码有 `scan_issue`、`archive_error`、`target_error`、`transfer_failed`、`cleanup_failed`。总问题数见 `summary.errors`。
 - `scanned` 和 `planned_sources` 以源文件或原包计数。`selected`、`selected_bytes`、`conflicts`、`will_write`、`will_skip` 按输出文件计数。`duplicates` 为另计的查重副本数。`will_delete` 表示预计删除的源项数。`cleanup_candidates` 为候选空目录数。
-- 执行另有 `written`、`copied`、`moved`、`extracted_archives`、`skipped_sources`、`skipped_members`、`failed_sources`、`deleted`、`removed_dirs`。`written` 计普通文件和包内实际写入成员。实际结果优先于预估。
-- 默认无明细。使用 `--details` 获取 `details` 和 `truncated`，默认最多 100 行，`--limit N` 范围为 1–1000。明细数组的 UTF-8 编码最多 256 KiB。达到任一上限而省略记录时，`truncated` 为 `true`，只返回完整行，摘要统计仍覆盖全部项目。每行有 `kind` 和 `source`。预览的 `file` 行给出 `member`、`target`、`action`、`bytes`、`category`、`delete_if_complete`，另有 `archive` 汇总行。执行的 `source` 行包含 `status`、`target`、`deleted` 和说明，`member` 行给出实际成员路径与状态。两种模式都可有 `duplicate`（`kept` 为选中来源）和 `directory` 行。
+- 执行另有 `verified`（整理中通过 SHA-256 的输出数，检测中为通过完整性校验的包数）、`written`、`copied`、`moved`、`extracted_archives`、`skipped_sources`、`skipped_members`、`failed_sources`、`deleted`、`removed_dirs`。`written` 计普通文件和包内实际写入成员。实际结果优先于预估。
+- 默认无明细。使用 `--details` 获取 `details` 和 `truncated`，默认最多 100 行，`--limit N` 范围为 1–1000。明细数组的 UTF-8 编码最多 256 KiB。达到任一上限而省略记录时，`truncated` 为 `true`，只返回完整行，摘要统计仍覆盖全部项目。每行有 `kind` 和 `source`。预览的 `file` 行给出 `member`、`target`、`action`、`bytes`、`category`、`delete_if_complete`，另有 `archive` 汇总行。执行的 `source` 行包含 `status`、`target`、`deleted` 、可用时的 `sha256` 和说明，`member` 行给出实际成员路径与状态。两种模式都可有 `duplicate`（`kept` 为选中来源）和 `directory` 行。

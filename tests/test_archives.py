@@ -43,6 +43,9 @@ class ArchiveTransferTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve()
+        data = patch("tidyfiles.paths.data_dir", return_value=self.base / "data")
+        data.start()
+        self.addCleanup(data.stop)
         self.src = self.base / "in"
         self.src.mkdir()
         self.out = self.src / "out"

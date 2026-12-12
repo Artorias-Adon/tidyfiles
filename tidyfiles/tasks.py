@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import fields
 from pathlib import Path
 
 from . import __version__
@@ -56,7 +57,7 @@ SCHEMA = {
         types=_list({**TEXT, "enum": list(CATEGORY_BY_KEY)}),
         flat=FLAG, extract=FLAG, archive_tool={**TEXT, "enum": list(TOOL_LABELS), "default": "auto"},
         conflict={**TEXT, "enum": [policy.value for policy in ConflictPolicy], "default": "skip"},
-        delete_source=FLAG, cleanup_empty=FLAG,
+        delete_source=FLAG, cleanup_empty=FLAG, record=FLAG,
         archives=_object(depth={"type": "integer", "minimum": 1, "maximum": MAX_DEPTH, "default": 1},
                          only={"type": "boolean", "description": "Exclude ordinary files. Defaults true for members or suffixes."},
                          ignore_junk=FLAG, suffixes=_list(),
@@ -75,6 +76,19 @@ SCHEMA = {
     "required": ["version", "sources"],
     "if": {"properties": {"operation": {"enum": ["archive_list", "archive_test"]}}, "required": ["operation"]},
     "else": {"required": ["destination"]},
+}
+
+MAX_TASKS = 100
+QUEUE = {
+    **_object(version=SCHEMA["properties"]["version"], operation={**TEXT, "enum": ["queue"]},
+              tasks={**_list(SCHEMA), "maxItems": MAX_TASKS}),
+    "required": ["version", "operation", "tasks"],
+}
+RECORD = {
+    **_object(version=SCHEMA["properties"]["version"],
+              operation={**TEXT, "enum": ["history", "retry", "undo"]},
+              run_id={**TEXT, "pattern": "^[0-9a-f]{32}$"}),
+    "required": ["version", "operation", "run_id"],
 }
 
 
@@ -97,6 +111,8 @@ def validate(value, schema=SCHEMA, path="task"):
     elif kind == "array":
         if len(value) < schema["minItems"]:
             raise ValueError(f"{path}: empty array")
+        if len(value) > schema.get("maxItems", len(value)):
+            raise ValueError(f"{path}: too many items")
         for index, child in enumerate(value):
             validate(child, schema["items"], f"{path}[{index}]")
     elif kind == "string":
@@ -124,7 +140,7 @@ def task_options(task: dict, config_path: Path | None = None) -> Options:
     if operation in {"organize", "compress"} and "destination" not in task:
         raise ValueError("task.destination: required")
     if operation != "organize":
-        common = {"version", "operation", "sources", "destination", "archives"}
+        common = {"version", "operation", "sources", "destination", "archives", "record"}
         if operation == "compress":
             extra = task.keys() - common - {"compression", "conflict"}
             if task.get("conflict") == "overwrite" or archive.keys() - {"ignore_junk"}:
@@ -160,12 +176,77 @@ def task_options(task: dict, config_path: Path | None = None) -> Options:
     )
 
 
+def task_from_options(options):
+    """Portable v1 task. Deliberately omit session secrets and executable paths."""
+    if not options.source:
+        raise ValueError("请先选择源文件夹")
+    task = dict(version=VERSION, sources=[options.source, *options.extra_sources],
+                destination=options.destination or str(Path(options.source) / "整理结果"),
+                recursive=options.recursive, flat=not options.categorized,
+                conflict=options.conflict.value)
+    if options.selected != frozenset(CATEGORY_BY_KEY):
+        task["types"] = sorted(options.selected)
+    if options.delete_source:
+        task["delete_source"] = True
+    if options.extract:
+        a = options.archives
+        archive = dict(depth=a.depth, only=a.only, ignore_junk=a.ignore_junk)
+        if a.suffixes:
+            archive["suffixes"] = list(a.suffixes)
+        if a.members is not None:
+            archive["members"] = [dict(source=str(p), path=m.as_posix()) for p, m in sorted(a.members)]
+        task.update(extract=True, archive_tool=options.tool, archives=archive)
+    rules = options.rules
+    for key in ("filters", "rename"):
+        obj = getattr(rules, key)
+        block = {}
+        for f in fields(obj):
+            value = getattr(obj, f.name)
+            if not f.init or value == f.default:
+                continue
+            if isinstance(value, (tuple, frozenset)):
+                value = sorted(value) if isinstance(value, frozenset) else list(value)
+            if f.name.startswith("modified_"):
+                value = value.isoformat()
+            block[f.name] = value
+        if block:
+            task[key] = block
+    if rules.subfolder.parts:
+        task["subfolder"] = rules.subfolder.as_posix()
+    if rules.folders:
+        task["folders"] = {k: p.as_posix() for k, p in rules.folders.items()}
+    if rules.cleanup_empty:
+        task["cleanup_empty"] = True
+    if rules.deduplicate != "off":
+        task["deduplicate"] = rules.deduplicate
+    task_options(task)
+    return task
+
+
 def capabilities():
     tar = bool(find_bsdtar())
     seven_zip, formats = find_7zip()
     python = "python" if os.name == "nt" else "python3"
     return {
-        "app_version": __version__, "operations": OPERATIONS, "schema": SCHEMA, "example": EXAMPLE,
+        "app_version": __version__, "operations": OPERATIONS + ["queue", "history", "retry", "undo"],
+        "schema": SCHEMA, "queue_schema": QUEUE, "record_schema": RECORD, "example": EXAMPLE,
+        "queue_example": {"version": 1, "operation": "queue", "tasks": [EXAMPLES[3], EXAMPLE]},
+        "recovery": {
+            "record": "Queues, source removal and record=true store signed local receipts. "
+                      "Use --run-id 32_LOWERCASE_HEX for exclusive creation before writes.",
+            "verification": "SHA-256 before and after publication for organize, rechecked before removal.",
+            "history": "Read run_id with --details --offset N. Zero-based index. No external reports.",
+            "retry": "Preview then --execute --confirm PLAN_ID. Missing outputs only. Never removes or overwrites.",
+            "undo": "Preview then --execute --confirm PLAN_ID. Only unchanged, non-overwriting moves. "
+                    "Copies, extracted archives, overwrites and directory cleanup are irreversible.",
+            "control": "--control FILE (outside input/output): pause, resume or cancel during execution. SIGINT cancels.",
+            "progress": {"stderr": "UTF-8 JSON Lines, with --progress",
+                         "events": ["scan", "plan", "record", "execute", "transfer", "task_done", "paused", "resumed"],
+                         "fields": "index (zero-based), tasks, done, total, status, run_id when applicable"},
+            "results": "results[] by index. history --details: status, written, deleted, sha256, "
+                       "undoable, undone, retryable. unconfirmed requires manual review.",
+            "example": {"version": 1, "operation": "history", "run_id": "0" * 32},
+        },
         "archive_examples": EXAMPLES,
         "archive_operations": {
             "archive_list": "Read-only. Use --details [--offset N] for source and member paths.",
@@ -186,7 +267,8 @@ def capabilities():
                        "decoders": sorted(formats)},
         },
         "run": f"{python} -m tidyfiles run --config - --json [--preview | --execute] "
-               "[--confirm PLAN_ID] [--details] [--limit N] [--offset N] [--progress]",
+               "[--confirm PLAN_ID] [--details] [--limit N] [--offset N] [--progress] "
+               "[--run-id ID] [--control FILE] [--password-stdin]",
         "defaults": "Preview, copy, skip conflicts, summary only. Relative paths use the working directory.",
         "confirmation": "For delete_source, cleanup_empty or overwrite, preview first. "
                         "Pass the resulting plan_id to --execute --confirm. Re-preview if stale.",
