@@ -62,6 +62,8 @@ class Advanced(tk.Toplevel):
         self.fields = {}
         self.pages, self.tabs = [], []
         self.bind("<Escape>", lambda _: self.destroy())
+        if p.aqua:
+            self.bind("<Command-w>", lambda _: self.destroy())
         self.label(self, "高级整理", "title", TEXT).pack(anchor="w", padx=p(24), pady=(p(16), 0))
         self.label(self, "设置仅在本次打开期间有效。应用后更新预览，确认整理时才写入。").pack(
             anchor="w", padx=p(24), pady=(p(4), p(10)))
@@ -129,7 +131,8 @@ class Advanced(tk.Toplevel):
         else:
             box = tk.Frame(row, bg=CARD, highlightbackground="#C8D3E4", highlightthickness=1)
             box.pack(fill="both", expand=True)
-            widget = tk.Entry(box, textvariable=var, font=p.fonts["small"], fg=TEXT, bd=0)
+            widget = tk.Entry(box, textvariable=var, font=p.fonts["small"], fg=TEXT, bg=CARD,
+                              insertbackground=ACCENT, bd=0)
             widget.pack(fill="both", expand=True, padx=p(8))
             widget.bind("<FocusIn>", lambda _: box.configure(highlightbackground=ACCENT))
             widget.bind("<FocusOut>", lambda _: box.configure(highlightbackground="#C8D3E4"))
@@ -141,7 +144,7 @@ class Advanced(tk.Toplevel):
             anchor="w", pady=(p(4), p(10)))
         box = tk.Frame(page, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         box.pack(fill="both", expand=True)
-        self.sources = tk.Listbox(box, bd=0, font=p.fonts["small"], fg=TEXT, height=5, width=1,
+        self.sources = tk.Listbox(box, bd=0, font=p.fonts["small"], fg=TEXT, bg=CARD, height=5, width=1,
                                   selectmode="extended", activestyle="none", exportselection=False)
         for orient, side, fill, command, key in (
             ("vertical", "right", "y", self.sources.yview, "yscrollcommand"),
@@ -212,7 +215,8 @@ class Advanced(tk.Toplevel):
         self.label(page, "按扩展名自定义分类", "button", TEXT).pack(anchor="w")
         self.label(page, "每行一条，例如 jpg, png = 设计/配图。右侧目录位于统一子目录下。").pack(
             anchor="w", pady=p(6))
-        self.routes = tk.Text(page, height=6, width=1, font=p.fonts["ui"], fg=TEXT, bd=0,
+        self.routes = tk.Text(page, height=6, width=1, font=p.fonts["ui"], fg=TEXT, bg=CARD,
+                              insertbackground=ACCENT, bd=0,
                               highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT,
                               padx=p(8), pady=p(6), wrap="none")
         self.routes.pack(fill="both", expand=True)

@@ -1,0 +1,99 @@
+name: macOS desktop
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    name: Aqua and CLI (${{ matrix.arch }})
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Check native Python and Aqua Tk
+        run: |
+          sw_vers
+          if ! python -c 'import tkinter'; then
+            brew install python-tk@3.12
+            echo "$(brew --prefix python@3.12)/libexec/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Install into a clean virtual environment
+        run: |
+          python -m venv "$RUNNER_TEMP/desktop"
+          source "$RUNNER_TEMP/desktop/bin/activate"
+          python - <<'PY'
+          import platform, sys, tkinter
+          print(sys.version, platform.machine())
+          assert platform.machine() == "${{ matrix.arch }}"
+          root = tkinter.Tk()
+          print(root.tk.call("info", "patchlevel"), root.tk.call("tk", "windowingsystem"))
+          assert root.tk.call("tk", "windowingsystem") == "aqua"
+          root.destroy()
+          PY
+          python -m pip install .
+          echo "$RUNNER_TEMP/desktop/bin" >> "$GITHUB_PATH"
+      - name: Run tests including Tk and filesystem integration
+        run: |
+          export HOME="$(mktemp -d)"
+          python -m unittest discover -s tests -v
+      - name: Exercise installed commands and both source launchers away from checkout
+        run: |
+          test -x TidyFiles.command && test -x start.sh
+          export HOME="$(mktemp -d)"
+          project="$HOME/源码 副本"
+          mkdir "$project"
+          cp -R tidyfiles TidyFiles.command start.sh main.py "$project/"
+          cd "$HOME"
+          mkdir "测试 输入"
+          echo hello > "测试 输入/文件.txt"
+          tidyfiles --list-types
+          tidyfiles-cli -s "测试 输入" -d "整理 输出" --dry-run
+          test ! -e "整理 输出"
+          tidyfiles-cli -s "测试 输入" -d "整理 输出"
+          cmp "测试 输入/文件.txt" "整理 输出/文档/文件.txt"
+          ls "Library/Application Support/TidyFiles/reports/"*.json
+          python -m tidyfiles capabilities --json | python -m json.tool >/dev/null
+          echo '{"version":1,"sources":["测试 输入"],"destination":"Agent 结果"}' |
+            tidyfiles run --config - --json --execute
+          cmp "测试 输入/文件.txt" "Agent 结果/文档/文件.txt"
+
+          # Enter the real mainloop and close via the registered window protocol.
+          mkdir probe
+          cat > probe/sitecustomize.py <<'PY'
+          import tkinter
+          run = tkinter.Tk.mainloop
+          def smoke(root, *args):
+              def close():
+                  assert root.winfo_ismapped() and "TidyFiles" in root.title()
+                  root.tk.eval(root.protocol("WM_DELETE_WINDOW"))
+              root.after(500, close)
+              root.after(10000, root.destroy)
+              return run(root, *args)
+          tkinter.Tk.mainloop = smoke
+          PY
+          export PYTHONPATH="$HOME/probe"
+          for launcher in tidyfiles-gui "$project/start.sh" "$project/TidyFiles.command"; do
+            HOME="$(mktemp -d)"
+            if [[ "$launcher" == *.command ]]; then
+              export TIDYFILES_PYTHON="$(command -v python)"
+            fi
+            "$launcher"
+            test -s "$HOME/Library/Application Support/TidyFiles/settings.json"
+          done

@@ -5,9 +5,44 @@ from __future__ import annotations
 
 import os
 import sys
+import unicodedata
 from pathlib import Path
 
 APP_NAME = "TidyFiles"
+
+
+def reservation_key(path: str | os.PathLike[str]) -> str:
+    """Compare planned names before they exist, without changing their spelling."""
+    if sys.platform == "darwin":
+        # normcase is a no-op on macOS, including on default APFS volumes.
+        # Prefer an extra rename/skip to overwriting a source on an alias.
+        return unicodedata.normalize("NFD", os.fspath(path).casefold())
+    return os.path.normcase(path)
+
+
+def _mac_directory(path: Path) -> Path:
+    """Recover the stored spelling of existing directories, including parents
+    of a new output folder. Path.resolve() alone can preserve user-typed case.
+    """
+    import fcntl
+
+    parent = path
+    while True:
+        try:
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except (FileNotFoundError, NotADirectoryError):
+            if parent == parent.parent:
+                return path
+            parent = parent.parent
+            continue
+        try:
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            stored = Path(os.fsdecode(raw.partition(b"\0")[0]))
+            if stored.is_absolute() and reservation_key(stored) == reservation_key(parent):
+                return stored / path.relative_to(parent)
+            return path
+        finally:
+            os.close(fd)
 
 
 def data_dir() -> Path:
@@ -77,6 +112,12 @@ def resolve_path(value: str | os.PathLike[str]) -> Path:
 
     path = Path(value).expanduser()
     try:
-        return path.resolve(strict=False)
+        resolved = path.resolve(strict=False)
     except OSError:
         return path.absolute()
+    if sys.platform == "darwin":
+        try:
+            return _mac_directory(resolved)
+        except OSError:
+            pass  # Some volumes or permissions do not allow F_GETPATH.
+    return resolved

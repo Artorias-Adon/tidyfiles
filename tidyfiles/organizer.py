@@ -26,7 +26,7 @@ from .archives import (
     TOOL_LABELS, ArchiveAction, Member, TransferCancelled, check_cancel, extract_archive, inspect_archive,
 )
 from .categories import CATEGORIES, CATEGORY_BY_KEY, Category, category_for
-from .paths import reports_dir, resolve_path
+from .paths import reports_dir, reservation_key, resolve_path
 from .rules import Rules, duplicates, split_name
 
 
@@ -820,25 +820,25 @@ class _Targets:
 
     def __init__(self, sources: Iterable[Path], overwrites=None, directories=()):
         self.overwrites = overwrites
-        self.reserved: set[str] = {os.path.normcase(path) for path in directories}
+        self.reserved: set[str] = {reservation_key(path) for path in directories}
         self.next_number: dict[tuple[str, int], int] = {}
         parents: dict[Path, str] = {}
         for source in sources:
             parent = source.parent
             if parent not in parents:
                 parents[parent] = os.path.realpath(parent)
-            self.reserved.add(os.path.normcase(os.path.join(parents[parent], source.name)))
+            self.reserved.add(reservation_key(os.path.join(parents[parent], source.name)))
 
     def reserve(self, path: Path) -> None:
         # Output parents have already been checked against their real paths.
-        self.reserved.add(os.path.normcase(path))
+        self.reserved.add(reservation_key(path))
 
     def choose(
         self, item: PlannedFile, output: PlannedOutput, conflict: ConflictPolicy,
         event: threading.Event | None = None,
     ) -> tuple[Path, str]:
         target = output.target
-        key = os.path.normcase(target)
+        key = reservation_key(target)
         if (output.member is None and conflict is ConflictPolicy.OVERWRITE and target.exists()
                 and item.entry.source.exists() and item.entry.source.samefile(target)):
             return target, "in_place"
@@ -867,7 +867,7 @@ class _Targets:
                 start = number
                 continue
             candidate = target.with_name(name)
-            if os.path.normcase(candidate) in self.reserved:
+            if reservation_key(candidate) in self.reserved:
                 number += 1
                 continue
             if number > start:

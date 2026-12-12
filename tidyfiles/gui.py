@@ -28,7 +28,7 @@ from .rules import Rules
 from .settings import load_settings, save_settings
 from .widgets import (
     ACCENT, BG, BORDER, CARD, DANGER, FIELD, MUTED, SOFT, SUCCESS, TEXT, WARNING,
-    Button, Check, FileTable, ScrollPanel, Theme, fit, icon,
+    Button, Check, FileTable, ScrollPanel, Theme, bind_return, fit, icon,
 )
 
 REPO_URL = "https://github.com/Artorias-Adon/tidyfiles"
@@ -42,6 +42,7 @@ class TidyFilesApp:
         self.root = root
         self.p = Theme(root)
         self.fonts = self.p.fonts
+        self.refresh_key = "⌘R" if self.p.aqua else "F5"
         settings = load_settings()
         self.organizer = Organizer()
         self.rules = Rules()
@@ -89,6 +90,12 @@ class TidyFilesApp:
         root.bind("<F5>", lambda e: self._start_scan())
         root.bind("<Control-Return>", lambda e: self._start_run())
         root.bind("<Escape>", lambda e: self._cancel())
+        if self.p.aqua:
+            root.bind("<Command-o>", lambda e: self._browse(True))
+            root.bind("<Command-r>", lambda e: self._start_scan())
+            root.bind("<Command-Return>", lambda e: self._start_run())
+            root.bind("<Command-w>", lambda e: self._on_close())
+            root.createcommand("::tk::mac::Quit", self._on_close)
         self.poll = root.after(50, self._drain_queue)
         if self.source_var.get().strip():
             self._schedule(delay=250)
@@ -189,7 +196,7 @@ class TidyFilesApp:
     def _build_paths(self, parent):
         p = self.p
         section, header = self._section(parent, "folder", "文件位置")
-        self.rescan_btn = Button(header, p, "重新扫描  F5", self._start_scan)
+        self.rescan_btn = Button(header, p, f"重新扫描  {self.refresh_key}", self._start_scan)
         self.rescan_btn.pack(side="right")
         row = tk.Frame(section, bg=CARD)
         row.pack(fill="x", pady=(p(3), p(2)))
@@ -230,7 +237,7 @@ class TidyFilesApp:
         placeholder.bind("<Button-1>", lambda e: entry.focus_set())
         entry.bind("<FocusIn>", sync)
         entry.bind("<FocusOut>", sync)
-        entry.bind("<Return>", lambda e: self._start_scan() if not e.state & 4 else None)
+        bind_return(entry, p, self._start_scan)
         variable.trace_add("write", sync)
         sync()
         return entry, button
@@ -425,7 +432,8 @@ class TidyFilesApp:
     def _idle(self):
         self._update_preview(None)
         self._empty("选择要整理的文件夹", "自动扫描并预览每个文件的去向", True)
-        self._status(MUTED, "准备就绪", "选择源文件夹，或按 Ctrl + O 浏览")
+        key = "⌘O" if self.p.aqua else "Ctrl + O"
+        self._status(MUTED, "准备就绪", f"选择源文件夹，或按 {key} 浏览")
 
     def _resize_preview(self, event):
         compact = event.width < self.p(565)
@@ -563,6 +571,8 @@ class TidyFilesApp:
         window.title("文件详情")
         window.transient(self.root)
         window.bind("<Escape>", lambda e: window.destroy())
+        if self.p.aqua:
+            window.bind("<Command-w>", lambda e: window.destroy())
         text = tk.Text(window, wrap="char", width=66, height=14, padx=self.p(16), pady=self.p(12),
                        font=self.fonts["ui"], fg=TEXT, bg=CARD, bd=0)
         scroll = ttk.Scrollbar(window, command=text.yview)
@@ -631,9 +641,21 @@ class TidyFilesApp:
     def _browse(self, source):
         if self.busy:
             return
-        current = (self.source_var if source else self.destination_var).get().strip().strip('"')
+        current = (self.source_var if source else self.destination_var).get()
+        initial = Path.home()
+        for value in (current, self.source_var.get()):
+            value = value.strip().strip('"')
+            if not value:
+                continue
+            try:
+                candidate = Path(value).expanduser().absolute()
+                if candidate.is_dir():
+                    initial = candidate
+                    break
+            except (OSError, RuntimeError, ValueError):
+                continue
         path = filedialog.askdirectory(parent=self.root, title="选择源文件夹" if source else "选择输出文件夹",
-                                       initialdir=current or self.source_var.get() or str(Path.home()),
+                                       initialdir=str(initial),
                                        mustexist=source)
         if path:
             (self.source_var if source else self.destination_var).set(str(Path(path)))
@@ -856,7 +878,7 @@ class TidyFilesApp:
     def _scan_error(self, message):
         self._invalidate()
         self._update_controls()
-        self._empty("无法生成预览", "检查文件夹路径或权限后，按 F5 重试")
+        self._empty("无法生成预览", f"检查文件夹路径或权限后，按 {self.refresh_key} 重试")
         self._status(DANGER, "无法生成预览", message)
 
     def _start_run(self):
@@ -946,7 +968,7 @@ class TidyFilesApp:
         elif self.scanning:
             self._invalidate()
             self._update_controls()
-            self._status(WARNING, "扫描已取消", "按 F5 重新扫描")
+            self._status(WARNING, "扫描已取消", f"按 {self.refresh_key} 重新扫描")
             self._empty("扫描已取消", "重新扫描后可继续整理")
 
     def _drain_queue(self):
@@ -986,13 +1008,13 @@ class TidyFilesApp:
 
     def _open_path(self, path):
         try:
-            if os.name == "nt":
+            if sys.platform == "darwin":
+                subprocess.run(["/usr/bin/open", str(Path(path).absolute())], check=True)
+            elif os.name == "nt":
                 os.startfile(str(path))
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(path)])
             else:
                 subprocess.Popen(["xdg-open", str(path)])
-        except OSError as error:
+        except (OSError, subprocess.CalledProcessError) as error:
             messagebox.showerror("无法打开", str(error), parent=self.root)
 
     def _on_close(self):

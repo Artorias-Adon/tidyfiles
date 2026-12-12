@@ -20,14 +20,38 @@ WARNING = "#A45809"
 DANGER = "#BC323A"
 
 
+def wheel_units(event, aqua):
+    """Aqua delivers small trackpad deltas, Windows and X11 send wheel ticks."""
+    if event.num in (4, 5):
+        return -3 if event.num == 4 else 3
+    if not event.delta:
+        return 0
+    if aqua:
+        return max(-6, min(6, -event.delta))
+    return -3 if event.delta > 0 else 3
+
+
+def bind_return(widget, theme, command):
+    widget.bind("<Return>", lambda _: command())
+    # Let modified Return reach the window without activating the focused
+    # button, opening row details or rescanning the source first.
+    widget.bind("<Control-Return>", lambda _: None)
+    if theme.aqua:
+        widget.bind("<Command-Return>", lambda _: None)
+
+
 class Theme:
     def __init__(self, root):
-        self.scale = min(max(1.0, round(root.winfo_fpixels("1i") / 96, 2)),
-                         root.winfo_screenwidth() / 872, root.winfo_screenheight() / 604)
+        self.aqua = root.tk.call("tk", "windowingsystem") == "aqua"
+        # Tk on Retina already exposes logical points for canvas and window geometry.
+        dpi_scale = 1.0 if self.aqua else max(1.0, round(root.winfo_fpixels("1i") / 96, 2))
+        self.scale = min(dpi_scale, root.winfo_screenwidth() / 872, root.winfo_screenheight() / 604)
         families = set(tkfont.families(root))
-        ui = next((name for name in ("Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC")
-                   if name in families), tkfont.nametofont("TkDefaultFont").actual("family"))
-        display = "Segoe UI" if "Segoe UI" in families else ui
+        choices = ("PingFang SC", "Heiti SC") if self.aqua else (
+            "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC")
+        default = tkfont.nametofont("TkDefaultFont", root=root).actual("family")
+        ui = next((name for name in choices if name in families), default)
+        display = default if self.aqua else "Segoe UI" if "Segoe UI" in families else ui
         self.fonts = {
             name: tkfont.Font(root, family=family, size=-self(size), weight=weight)
             for name, family, size, weight in (
@@ -122,7 +146,7 @@ class Button(tk.Canvas):
         self.bind("<Button-1>", self._press)
         self.bind("<ButtonRelease-1>", self._release)
         self.bind("<space>", lambda e: self.invoke())
-        self.bind("<Return>", lambda e: self.invoke() if not e.state & 4 else None)
+        bind_return(self, theme, self.invoke)
         for event in ("<FocusIn>", "<FocusOut>", "<Configure>"):
             self.bind(event, self._paint)
         self.bind("<Enter>", lambda e: self.update_style(hover=True))
@@ -259,8 +283,9 @@ class ScrollPanel(tk.Frame):
         self.canvas.bind("<Configure>", self._resize)
         self.inner.bind("<Configure>", self._resize)
         root.bind("<MouseWheel>", self._wheel, add="+")
-        root.bind("<Button-4>", self._wheel, add="+")
-        root.bind("<Button-5>", self._wheel, add="+")
+        if not theme.aqua:
+            root.bind("<Button-4>", self._wheel, add="+")
+            root.bind("<Button-5>", self._wheel, add="+")
         root.bind("<FocusIn>", self._reveal, add="+")
 
     def _resize(self, event):
@@ -287,7 +312,7 @@ class ScrollPanel(tk.Frame):
 
     def _wheel(self, event):
         if str(event.widget).startswith(str(self) + "."):
-            self.canvas.yview_scroll(-3 if event.num == 4 or event.delta > 0 else 3, "units")
+            self.canvas.yview_scroll(wheel_units(event, self.theme.aqua), "units")
             return "break"
 
     def _reveal(self, event):
@@ -320,9 +345,11 @@ class FileTable(tk.Canvas):
             self.bind(event, self._schedule)
         self.bind("<Button-1>", self._click)
         self.bind("<Double-Button-1>", lambda e: on_open() if e.y >= self.header else None)
-        self.bind("<Return>", lambda e: on_open() if not e.state & 4 else None)
-        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.bind(event, self._wheel)
+        bind_return(self, theme, on_open)
+        self.bind("<MouseWheel>", self._wheel)
+        if not theme.aqua:
+            for event in ("<Button-4>", "<Button-5>"):
+                self.bind(event, self._wheel)
         for key in ("Up", "Down", "Home", "End", "Prior", "Next"):
             self.bind("<" + key + ">", self._key)
 
@@ -355,7 +382,7 @@ class FileTable(tk.Canvas):
         self._schedule()
 
     def _wheel(self, event):
-        self._scroll("scroll", -3 if event.num == 4 or event.delta > 0 else 3)
+        self._scroll("scroll", wheel_units(event, self.p.aqua))
         return "break"
 
     def _key(self, event):
