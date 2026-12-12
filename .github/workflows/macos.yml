@@ -47,7 +47,7 @@ jobs:
           assert root.tk.call("tk", "windowingsystem") == "aqua"
           root.destroy()
           PY
-          python -m pip install .
+          python -m pip install ".[media]"
           echo "$RUNNER_TEMP/desktop/bin" >> "$GITHUB_PATH"
       - name: Run tests including Tk and filesystem integration
         run: |

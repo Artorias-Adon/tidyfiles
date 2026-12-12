@@ -89,6 +89,56 @@ with tempfile.TemporaryDirectory() as folder:
 }
 ```
 
+## 媒体任务
+
+使用 `organize` 的可选字段 `media`，支持方案和队列。先调用 `capabilities --json`，检查 `schema.properties.media`、`media_examples` 和本机的 `backends`。图片需要 `pillow`，编码格式见其 `formats`。视频元数据需要 `ffprobe`，视频缩略图另需 `ffmpeg`。未安装组件时查看对应的 `available` 和 `reason`。普通文件整理、按后缀提图和内置压缩包功能无需这些组件。
+
+### 先复核，再导出图片
+
+```json
+{
+  "version": 1, "sources": ["相机", "手机"], "destination": "旅拍归档",
+  "filters": {"extensions": ["jpg", "png", "webp"]},
+  "rename": {"prefix": "旅行_", "start": 1}, "conflict": "rename",
+  "media": {
+    "kind": "images", "min_short_edge": 1080, "by_date": true, "by_orientation": true,
+    "similar": true, "thumbnails": true, "convert": "webp"
+  }
+}
+```
+
+1. 用 `run --config task.json --json --preview --details --limit 10` 读取明细。按 `file` 行中的 `media.similar_group` 对照，忽略空组号。每组的 `recommended` 只提示像素最多的一张，像素数相同时优先较大的文件。相似分组比较校正方向后的灰度差异哈希与平均色，可能误判或漏判。它不会自动过滤、覆盖或删除候选。
+2. 初始保留全部版本。人工决定哪些文件不输出后，将它们的 `source` 原样加入 `media.exclude` 数组。执行前用新配置重新预览，核对 `target`、冲突和 `issues`。预览大小为输入字节数。提交同一份任务，用 `--execute --confirm PLAN_ID --progress --details` 执行。不要对未审核的覆盖任务自动确认。
+3. 文件行的 `media` 提供 `kind`、`width`、`height`、`orientation`、`captured`、`codec`、`seconds`、`similar_group`、`recommended` 和 `convert`。未提供或不适用的数据可为 `null`。只有预览且启用 `thumbnails` 时才生成 `thumbnail_png`，内容为最长边 128 像素的 PNG 的 Base64 字符串。缩略图不可用时查看 `thumbnail_error`，仍可处理已识别的文件。分页时按已读行数增加 `--offset` 并比对 `plan_id`，避免输出明细及缩略图进入不必要的日志。
+
+### 按视频元数据筛选并携带关联文件
+
+```json
+{
+  "version": 1, "sources": ["影片"], "destination": "视频归档",
+  "types": ["videos"], "media": {
+    "kind": "videos", "min_width": 1920, "min_height": 1080,
+    "min_seconds": 30, "max_seconds": 7200, "codecs": ["h264", "hevc"],
+    "by_date": true, "companions": true, "thumbnails": true
+  }
+}
+```
+
+| 字段 | 行为 |
+| --- | --- |
+| `kind` | 默认 `images`。另有 `videos`、`both`。先应用普通文件类型与高级筛选。指定 `both` 时，图片和视频各自应用对应规则。 |
+| `min_width` / `max_width` / `min_height` / `max_height` / `min_short_edge` | 校正方向后的宽、高、最短边。像素和时长均为非负整数，含边界，省略或 0 表示不限。 |
+| `orientation` / `by_orientation` | 前者筛选 `landscape`、`portrait`、`square`。后者按横屏、竖屏、方形建立目录。 |
+| `by_date` | 读取照片 EXIF 拍摄日期或视频 creation_time，按元数据日期生成 `年/月`，缺失放入「日期未知」。顺序为既有分类目录、拍摄年月、方向、视频关联目录。 |
+| `min_seconds` / `max_seconds` / `codecs` | 按时长和视频编码名数组筛选。启用时长条件时过滤时长未知的视频。 |
+| `similar` / `thumbnails` / `exclude` | 相似分组和缩略图均默认关闭。排除数组接受文件路径，省略表示全部参与。明确设置的 SHA-256 内容查重仍会在媒体筛选后独立生效。 |
+| `convert` | 可选 `jpg`、`png`、`webp`。转换静态图片，校正方向，JPG 透明区填白。输出不复制 EXIF 等源元数据。先重新解码临时文件核对格式和尺寸，再核对发布前后的 SHA-256。执行明细返回输出摘要。保留原件，转换副本不可撤销。 |
+| `companions` | 默认关闭。开启时给每个入选视频建立子目录，附带同目录同名字幕、封面或 NFO，如 `片名.zh-CN.srt`、`片名.ass`、`片名.cover.jpg`、`片名.png`。关联文件随主视频选取，额外带入，不受主文件的类型或大小过滤，仍遵守 `exclude` 和同名策略。行内 `media.kind` 为 `companion`，`media.owner` 指向视频。 |
+
+媒体任务仅处理普通文件，拒绝同时指定 `extract:true` 或 `delete_source:true`。如需处理包内媒体，先单独执行提取，再对输出目录发起一次新调用。静态图转换不处理多帧文件，图片上限 5000 万像素。视频工具单次读取超时为 20 秒。支持的容器和编解码器取决于本机组件。仅做视频筛选时无需 Pillow。
+
+媒体分析期间 `--progress` 可返回 `event=media`、`done`、`total`。摘要中 `similar_groups` 为人工排除前的候选组数，`media_filtered` 为被媒体条件过滤的数量，`media_excluded` 为手动排除及随主视频排除的数量，`conversions` 为计划转换数，`converted` 为实际转换数。组件缺失或无法读取时，检查 `issues[].code` 的 `media_backend_unavailable`、`media_unreadable`，明细中有 `media_issue` 行。只有问题项时返回 `failed`，同时存在可处理项时按通用规则返回 `partial`。分析阶段未入选的文件不在可重试的写入清单内，修复输入或安装组件后应重新预览。
+
 ## 压缩包任务
 
 `capabilities --json` 的 `archive_examples` 给出各操作示例，`archive_operations` 描述后端限制、私密输入和资源上限。以下任务均可保存为 UTF-8 JSON，使用同一个 `run --config FILE --json` 入口。路径相对当前工作目录解析。
@@ -173,6 +223,7 @@ def run_private(task_file, password_bytes):
 | `sources` | 必填，非空目录路径数组。路径相对调用进程的工作目录解析，支持 `~`。重复路径只扫描一次。递归时父目录覆盖已列出的后代来源，所有显式来源根目录均受保护。 |
 | `destination` | 整理及压缩必填。可以放在来源内，扫描会排除整棵输出目录。不可等于来源或包含来源。 |
 | `archives` / `compression` | 按操作选择适用字段，见上方压缩包任务。 |
+| `media` | 可选图片、视频筛选及输出规则，见[媒体任务](#媒体任务)。 |
 | `recursive` | 默认 `true`。关闭时分别扫描每个来源的第一层。 |
 | `types` | 内置分类 key 数组，如 `["images","documents"]`。省略选全部。平铺时仍生效。 |
 | `extract` / `archive_tool` | 解压默认关闭。开启后按成员类型跨包合并，普通文件一起整理。工具可选 `auto`（默认）、`builtin`、`bsdtar`，仅在开启解压时指定。JSON 不接受任意可执行文件路径。 |

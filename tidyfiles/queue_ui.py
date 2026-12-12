@@ -33,7 +33,7 @@ LABELS = {
     "copied": "已复制", "moved": "已移动", "renamed": "改名", "overwrite": "覆盖", "skip": "跳过",
     "skipped": "已跳过", "extracted": "已提取", "copy": "复制", "extract": "提取", "error": "异常",
     "blocked": "已阻止", "compressed": "已压缩", "compress": "压缩", "listed": "已列出", "verified": "已检测",
-    "removed": "已清理空目录",
+    "removed": "已清理空目录", "convert": "转换", "media_issue": "媒体异常",
     "unconfirmed": "中断 · 请人工核对", "remove_if_empty": "清理空目录", "in_place": "原位",
 }
 
@@ -79,6 +79,8 @@ def describe(task):
             labels.append(f"{len(opt.selected)} 类")
         if opt.extract:
             labels.append(f"解压 {opt.archives.depth} 层")
+        if opt.media:
+            labels.append(opt.media.summary())
         labels.append(rule_summary(opt.extra_sources, opt.rules))
     if task.get("delete_source"):
         labels.append("校验后删除原件")
@@ -527,7 +529,9 @@ class QueueDialog(tk.Toplevel):
         password, path = self.password, self.app.scheme_path
 
         def progress(phase, **data):
-            if phase == "transfer":
+            if phase in ("transfer", "media"):
+                if phase == "media":
+                    data["name"] = "检查媒体"
                 self.last.append(data)
             else:
                 self.messages.put((phase, data))
@@ -677,11 +681,13 @@ class QueueDialog(tk.Toplevel):
             if i is None:
                 return
             task = self.tasks[i]
-            title = f"任务 {i+1:02}    {describe(task)}"
+            title = f"任务 {i+1:02}    {NAMES[task.get('operation', 'organize')]}"
             note = ("校验成功后删除原件" if task.get("delete_source") else "保留原件") + "   ·   "
             note += "含子目录" if task.get("recursive", True) else "仅第一层"
             if task.get("operation", "organize") == "organize":
                 note += "   ·   " + ("整包成功后才可删除" if task.get("extract") else "写入后核验 SHA-256")
+            if task.get("operation", "organize") == "organize":
+                lines += [("整理规则", "title"), (describe(task).removeprefix("整理 · "), "")]
             lines += [("来源", "title"), ("\n".join(task["sources"]), "")]
             if task.get("destination"):
                 lines.extend([("输出", "title"), (task["destination"], "")])
@@ -701,9 +707,9 @@ class QueueDialog(tk.Toplevel):
         if rows:
             lines.append(("逐项结果" if data.get("mode") == "execute" or data.get("operation") == "history" else "预览明细", "title"))
         for row in rows:
-            action = row.get("status") or row.get("action", "")
+            action = row.get("status") or row.get("action") or ("media_issue" if row["kind"] == "media_issue" else "")
             label = "已撤销" if row.get("undone") else LABELS.get(action, action)
-            color = "danger" if action in {"failed", "changed", "occupied", "missing", "unsafe_path", "error"} else ""
+            color = "danger" if action in {"failed", "changed", "occupied", "missing", "unsafe_path", "error", "media_issue"} else ""
             name = row.get("member") or row.get("path") or row.get("source") or "—"
             if row.get("target"):
                 name += "  →  " + row["target"]

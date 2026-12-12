@@ -56,7 +56,17 @@ jobs:
           printf '%s' "$task" | tidyfiles run --config - --json --execute --confirm "$id" > result.json
           python3 -c 'import json; assert json.load(open("result.json"))["summary"]["written"] == 1'
           cmp '输入 目录/原件.txt' '输出/原件.txt'
-          for suite in core archives archive_jobs tasks headless recovery; do
+          for suite in core archives archive_jobs tasks headless recovery media; do
             python3 -m unittest discover -s agent-tests -p "test_$suite.py" -v
           done
+          SH
+      - name: Exercise optional media without Tk or a display
+        run: |
+          apt-get install -y --no-install-recommends ffmpeg
+          /opt/agent/bin/python3 -m pip install --only-binary=:all: "Pillow>=10"
+          cd /tmp
+          runuser -u nobody -- env -i HOME=/tmp LANG=C.UTF-8 PATH=/opt/agent/bin:/usr/bin:/bin sh -eu <<'SH'
+          python3 -c 'import importlib.util; assert importlib.util.find_spec("tkinter") is None'
+          tidyfiles capabilities --json | python3 -c 'import json,sys; b=json.load(sys.stdin)["backends"]; assert all(b[k]["available"] for k in ("pillow","ffprobe","ffmpeg"))'
+          python3 -m unittest discover -s agent-tests -p "test_media.py" -v
           SH

@@ -53,6 +53,17 @@ with tempfile.TemporaryDirectory() as tmp:
 PY
 ```
 
+## 按需启用媒体
+
+先执行 `.venv/bin/tidyfiles capabilities --json`。图片处理看 `backends.pillow.available` 和 `formats`，视频元数据看 `backends.ffprobe.available`，视频缩略图另看 `backends.ffmpeg.available`。缺少组件时读取 `reason`。按需在虚拟环境执行 `.venv/bin/python3 -m pip install ".[media]"`，需要视频功能时安装系统包 `ffmpeg`。这些能力均可在没有 Tk 的环境运行。
+
+```sh
+printf '%s' '{"version":1,"sources":["素材"],"destination":"图片归档","media":{"min_short_edge":1080,"by_date":true,"similar":true}}' |
+  .venv/bin/tidyfiles run --config - --json --preview --details --limit 20
+```
+
+默认只返回元数据。需要人工对照时才启用 `media.thumbnails`，通过分页控制返回大小。媒体处理逐文件进行，大量高分辨率图片可按目录分批，跨批不会比较相似度。组件不可用时可继续按文件类型复制原件。需要先从包中提图时，请先执行提取任务，再单独预览媒体任务。见[媒体任务](TASKS.md#媒体任务)。
+
 ## 调用约定
 
 - `capabilities --json` 返回 `schema`、`operations`、`backends`、`limits` 和 `exit_codes`。普通文件无需解压工具。开启 `extract` 后，7z/RAR 需要 bsdtar 和带相应解码器的 7z 或 7zz。查看 `backends.bsdtar.available` 和 `decoders`，缺工具可选内置支持的格式，或关闭解压保留整个压缩包。

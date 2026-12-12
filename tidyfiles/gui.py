@@ -50,6 +50,7 @@ class TidyFilesApp:
         settings = load_settings()
         self.organizer = Organizer()
         self.rules = Rules()
+        self.media = self.media_dialog = None
         self.extra_sources = ()
         self.source_var = tk.StringVar(value=settings["source"])
         self.destination_var = tk.StringVar(value=settings["destination"])
@@ -162,16 +163,18 @@ class TidyFilesApp:
             self._label(bar, image=self._header_logo).pack(side="left", padx=(0, p(9)))
         self._label(bar, "TidyFiles", "title").pack(side="left")
         tk.Frame(bar, bg=BORDER, width=1, height=p(18)).pack(side="left", padx=p(14))
-        self._label(bar, "文件整理", "ui", MUTED).pack(side="left")
         self.advanced_btn = Button(bar, p, "多源与高级规则", self._advanced, glyph="settings",
-                                   kind="secondary", width=156, height=34, font="label")
-        self.advanced_btn.pack(side="left", padx=p(18))
+                                   kind="secondary", width=148, height=34, font="label")
+        self.advanced_btn.pack(side="left")
+        self.media_btn = Button(bar, p, "图片与视频", self._media_dialog, glyph="image",
+                                kind="secondary", width=132, height=34, font="label")
+        self.media_btn.pack(side="left", padx=p(10))
         self.queue_btn = Button(bar, p, "方案与队列", self._queue_dialog,
                                 kind="secondary", width=124, height=34, font="label")
         self.queue_btn.pack(side="left")
         Button(bar, p, "GitHub", lambda: webbrowser.open(REPO_URL),
                glyph="external").pack(side="right")
-        self._label(bar, f"v{__version__}    ·    GPLv3+", color=MUTED).pack(side="right", padx=p(16))
+        self._label(bar, f"v{__version__}", color=MUTED).pack(side="right", padx=p(12))
 
     def _build_body(self):
         p = self.p
@@ -326,8 +329,9 @@ class TidyFilesApp:
         self.compact = self.short = False
         panel.bind("<Configure>", self._resize_preview)
         self.rule_bar = tk.Frame(panel, bg=SOFT, padx=p(8), pady=p(3))
-        self.clear_btn = Button(self.rule_bar, p, "清除", lambda: self.apply_rules((), Rules()))
-        self.edit_btn = Button(self.rule_bar, p, "修改", self._advanced, font="label")
+        self.clear_btn = Button(self.rule_bar, p, "清除", self._clear_rules)
+        self.edit_btn = Button(self.rule_bar, p, "修改", lambda: self._media_dialog() if self.media
+                               else self._advanced(), font="label")
         self.clear_btn.pack(side="right")
         self.edit_btn.pack(side="right")
         self.rule_text = self._label(self.rule_bar, color=ACCENT, width=1)
@@ -342,7 +346,10 @@ class TidyFilesApp:
             box.grid(row=0, column=i, sticky="ew", pady=p(10))
             if i:
                 tk.Frame(box, width=1, height=p(36), bg=BORDER).pack(side="left")
-            self._label(box, text, color=MUTED).pack(anchor="w", padx=p(12))
+            caption = self._label(box, text, color=MUTED)
+            caption.pack(anchor="w", padx=p(12))
+            if i == 1:
+                self.secondary_stat = caption
             stat = self._label(box, "—", "stat", ACCENT if i == 0 else TEXT)
             stat.pack(anchor="w", padx=p(12))
             self.stats.append(stat)
@@ -466,7 +473,9 @@ class TidyFilesApp:
     def _render_stats(self):
         preview = self.preview
         if preview:
-            stats = (f"{len(preview.files):,}", f"{preview.packed:,}", human_size(preview.size),
+            media = preview.plan.media
+            self.secondary_stat.configure(text="相似组" if media else "其中包内")
+            stats = (f"{len(preview.files):,}", f"{media.groups if media else preview.packed:,}", human_size(preview.size),
                      f"{preview.writes:,}")
             overview = f"{len(preview.categories)} 种类型"
             if preview.packages:
@@ -489,7 +498,8 @@ class TidyFilesApp:
         self._render_stats()
         if preview and not preview.files and preview.cleanup:
             self.tab = "cleanup"
-        elif preview and not preview.files and preview.skipped and not any(self.inventory.counts.values()):
+        elif preview and not preview.files and preview.skipped and (
+                preview.plan.media or not any(self.inventory.counts.values())):
             self.tab = "skipped"
         elif preview and not getattr(preview, self.tab):
             self.tab = "files"
@@ -502,7 +512,7 @@ class TidyFilesApp:
             count = len(getattr(preview, key)) if preview else 0
             if key == "duplicates":
                 count = len(preview.groups) if preview else 0
-            if ((key == "cleanup" and not self.rules.cleanup_empty)
+            if ((key == "packages" and self.media) or (key == "cleanup" and not self.rules.cleanup_empty)
                     or (key == "duplicates" and not count)):
                 button.pack_forget()
                 continue
@@ -603,6 +613,33 @@ class TidyFilesApp:
         if not self.busy:
             self.editor = Advanced(self)
 
+    def _clear_rules(self):
+        self.media = None
+        self.apply_rules((), Rules())
+
+    def _media_dialog(self):
+        if self.busy:
+            return
+        if not self.source_var.get().strip():
+            self.source_entry.focus_set()
+            self._status(WARNING, "请先选择源文件夹", "选好来源后可对照图片、筛选视频或转换格式")
+            return
+        if self.media_dialog:
+            self.media_dialog.lift()
+        else:
+            from .media_ui import MediaDialog
+            self.media_dialog = MediaDialog(self)
+
+    def apply_media(self, media):
+        self.media = media
+        if media:
+            self.extract_var.set(False)
+            self.password = None
+            self.delete_var.set(False)
+        self.tab = "files"
+        self._rules_changed()
+        self._schedule(delay=0)
+
     def apply_rules(self, sources, rules):
         self.extra_sources, self.rules = tuple(sources), rules
         self.delete_var.set(False)
@@ -611,7 +648,8 @@ class TidyFilesApp:
 
     def _rules_changed(self):
         self.source_label.configure(text=f"主来源  + {len(self.extra_sources)} 个" if self.extra_sources else "源文件夹")
-        active = self.extra_sources or self.rules != Rules()
+        self.media_btn.update_style(active=bool(self.media))
+        active = self.extra_sources or self.rules != Rules() or self.media
         if active:
             self.rule_bar.pack(fill="x", padx=self.p(16), pady=(0, self.p(6)),
                                before=self.tab_bar if self.short else self.stats_box)
@@ -621,10 +659,11 @@ class TidyFilesApp:
         self._delete_changed()
 
     def _render_rules(self):
-        summary = rule_summary(self.extra_sources, self.rules)
+        media = self.media.summary() if self.media else ""
+        summary = " · ".join(filter(None, (media, rule_summary(self.extra_sources, self.rules))))
         font, width = self.fonts["small"], self.rule_text.winfo_width()-4
         if font.measure(summary) > width:
-            summary = rule_summary(self.extra_sources, self.rules, compact=True)
+            summary = " · ".join(filter(None, (media, rule_summary(self.extra_sources, self.rules, compact=True))))
         self.rule_text.configure(text=fit(summary, font, width))
 
     def _recursive_changed(self):
@@ -704,6 +743,7 @@ class TidyFilesApp:
         for key, var in self.category_vars.items():
             var.set(key in options.selected)
         self.archives = options.archives
+        self.media = options.media
         self.extract_var.set(options.extract)
         self.tool_label.set(TOOL_LABELS[options.tool])
         self.delete_var.set(False)
@@ -713,6 +753,9 @@ class TidyFilesApp:
         self._on_archive_changed()
 
     def _on_archive_changed(self):
+        if self.extract_var.get() and self.media:
+            self.media = None
+            self._rules_changed()
         if not self.extract_var.get() or self.tool_label.get() == TOOL_LABELS["bsdtar"]:
             self.password = None
         if self.extract_var.get() and not self.tools_detected and not self.probe_pending:
@@ -780,7 +823,7 @@ class TidyFilesApp:
             frozenset(key for key, var in self.category_vars.items() if var.get()),
             POLICIES[self.conflict_label_var.get()],
             self.extra_sources, self.rules, self.delete_var.get(), filter_flat=True, archives=self.archives,
-            config_path=self.scheme_path,
+            config_path=self.scheme_path, media=self.media,
         )
 
     def _update_controls(self):
@@ -788,8 +831,9 @@ class TidyFilesApp:
         extracting = self.extract_var.get()
         for widget in (self.source_browse, self.destination_browse, self.recursive_check,
                        self.extract_check, self.categorize_toggle, self.delete_check, self.advanced_btn,
-                       self.clear_btn, self.edit_btn, self.archive_btn, self.queue_btn):
+                       self.clear_btn, self.edit_btn, self.archive_btn, self.queue_btn, self.media_btn):
             widget.update_style(enabled=enabled)
+        self.delete_check.update_style(enabled=enabled and not self.media)
         for entry in (self.source_entry, self.destination_entry):
             entry.configure(state="normal" if enabled else "disabled")
         self.rescan_btn.update_style(enabled=enabled and not self.scanning)
@@ -824,6 +868,10 @@ class TidyFilesApp:
             hint = "平铺输出，仍按勾选的类型筛选"
         if self.rules.folders:
             hint = "已启用自定义目录，仍按原文件类型筛选"
+        if self.media:
+            hint = "仅处理勾选类型中符合媒体规则的文件"
+            tool_hint = "媒体模式保留原件，开启解压会退出媒体模式"
+            self.tool_hint.configure(text=tool_hint)
         self.category_hint.configure(text=hint)
         for btn in self.selection_buttons.values():
             btn.update_style(enabled=enabled)
@@ -843,6 +891,7 @@ class TidyFilesApp:
             self.cancel_btn.pack_forget()
 
     def _source_changed(self, *_args):
+        self.media = None
         self.archives = ArchiveOptions()
         self.password = None
         self.delete_var.set(False)
@@ -886,6 +935,8 @@ class TidyFilesApp:
         detail = "读取普通文件和压缩包清单" if options.extract else "读取文件类型与大小"
         if self.inventory:
             detail = "核对目标位置和同名文件"
+        if options.media:
+            detail = "读取媒体信息，按 Esc 可取消"
         self._status(ACCENT, title, detail)
         self._empty(title, detail)
         self.progress.configure(mode="indeterminate", maximum=100)
@@ -907,7 +958,10 @@ class TidyFilesApp:
                     return
                 if inventory is not cached:
                     messages.put(("inventory", token, inventory))
-                preview = build_preview(organizer, options, inventory, destination, cancel, password=password)
+                def media_progress(phase, done, total):
+                    messages.put(("media", token, done, total))
+                preview = build_preview(organizer, options, inventory, destination, cancel, password=password,
+                                        media_progress=media_progress)
                 if not cancel.is_set():
                     messages.put(("preview", token, preview, time.perf_counter()-start, completion))
             except TransferCancelled:
@@ -927,6 +981,8 @@ class TidyFilesApp:
         elif preview.cleanup:
             self._status(WARNING, "请核对空目录清单",
                          f"预计清理 {len(preview.cleanup):,} 个空目录  ·  预计写入 {preview.writes:,} 个文件")
+        elif preview.plan.media and preview.plan.media.issues:
+            self._status(WARNING, "部分媒体无法处理", next(iter(preview.plan.media.issues.values()))[1])
         elif not preview.files and count:
             self._status(WARNING, "没有匹配的文件", "调整文件类型或重新选择文件夹")
         elif preview.groups and len(preview.skipped) == len(preview.plan.duplicates):
@@ -957,7 +1013,7 @@ class TidyFilesApp:
         plan = preview.plan
         note = "保留全部源文件和原包。"
         if delete:
-            note = "成功写入后删除对应源文件，无法撤销。"
+            note = "校验成功后删除对应源文件。未覆盖的普通移动可在执行记录中尝试撤销。"
             if preview.packages:
                 note += "\n仅完整提取成功后删除原包。部分提取、跳过或失败的原包会保留。"
         conflict = preview.conflict
@@ -966,6 +1022,8 @@ class TidyFilesApp:
         layout = "按类型分文件夹" if plan.categorized else "平铺"
         if self.rules.folders:
             layout += "，自定义分类优先"
+        if plan.media:
+            layout += " · " + plan.media.options.summary()
         message = (
             f"共 {len(plan.roots)} 个来源，已选 {len(preview.files):,} 个文件（{human_size(preview.size)}），"
             f"预计写入 {preview.writes:,} 个。\n\n{plan.destination}\n\n"
@@ -1003,9 +1061,10 @@ class TidyFilesApp:
                     result = organizer.execute(preview.plan, delete_source=delete, conflict=preview.conflict,
                                                progress=progress.append, cancel_event=cancel,
                                                password=password, journal=receipt)
+                    media = preview.plan.media
                     receipt.append("task", status="cancelled" if result.cancelled else
-                                   "failed" if result.failed else "ok", sync=True)
-                messages.put(("done", result, summarize(result)))
+                                   "failed" if result.failed else "partial" if media and media.issues else "ok", sync=True)
+                messages.put(("done", result, summarize(result, media)))
             except Exception as error:
                 messages.put(("failed", str(error)))
 
@@ -1075,6 +1134,8 @@ class TidyFilesApp:
                     self._update_controls()
                     self._status(ACCENT, "正在核对输出位置", "检查同名文件和预计写入数量")
                     self._empty("正在生成预览", "核对同名文件和输出位置")
+                elif kind == "media":
+                    self._status(ACCENT, "正在检查媒体", f"已检查 {args[1]:,} / {args[2]:,} 项")
                 elif kind == "preview":
                     self._ready(*args[1:])
                 elif kind == "error":
@@ -1093,6 +1154,8 @@ class TidyFilesApp:
             messagebox.showerror("无法打开", str(error), parent=self.root)
 
     def _on_close(self):
+        if self.media_dialog:
+            self.media_dialog.close()
         if self.queue_dialog:
             self.queue_dialog.close()
             if self.queue_dialog:
@@ -1126,16 +1189,18 @@ class TidyFilesApp:
         self.root.destroy()
 
 
-def summarize(result: ExecutionResult):
+def summarize(result: ExecutionResult, media=None):
     """Aggregate potentially large result sets outside the event loop."""
-    counts = (("提取", result.extracted, "包"), ("复制", result.copied, "个"),
+    converted = sum(i.written for i in result.outcomes if media and media.items[i.source].convert)
+    counts = (("提取", result.extracted, "包"), ("复制", result.copied-converted, "个"),
+              ("转换", converted, "个"), ("媒体异常", len(media.issues) if media else 0, "项"),
               ("移动", result.moved, "个"), ("跳过", result.skipped, "项"), ("失败", result.failed, "项"),
               ("清理", len(result.removed_dirs), "个空目录"))
     summary = "  ·  ".join(f"{label} {n:,} {unit}" for label, n, unit in counts if n) or "没有处理文件"
     color, title = SUCCESS, "整理完成"
     if result.cancelled:
         color, title = WARNING, "整理已取消"
-    elif result.failed:
+    elif result.failed or media and media.issues:
         color, title = WARNING, "整理完成，部分文件失败"
     elif result.cleanup_issues:
         color, title = WARNING, "部分空目录未清理"

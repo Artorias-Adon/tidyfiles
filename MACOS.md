@@ -29,6 +29,12 @@ sh start.sh
 
 同一批任务中，大小写不同或 Unicode 规范等价的输出名会按同名策略处理，例如 `Café.txt` 与 `CAFÉ.TXT`。即使选择覆盖，也会保护本次已写入的目标。对于区分大小写的卷，此保守处理可能额外改名或跳过文件。磁盘上已有的文件还会按实际文件系统检查。压缩包内部若包含无法在同一临时目录共存的路径，解压可能失败，原包会保留。
 
+## 可选媒体组件
+
+在项目目录使用 `.venv/bin/python -m pip install ".[media]"` 安装图片组件，并用同一解释器运行 `TIDYFILES_PYTHON="$PWD/.venv/bin/python" sh start.sh`。使用 Homebrew 时可按需安装 `brew install ffmpeg`，视频筛选调用 `ffprobe`，视频缩略图调用 `ffmpeg`。程序也会检查 `/opt/homebrew/bin` 和 `/usr/local/bin`。
+
+在「图片与视频」中用触控板滚动对照，方向键定位，空格选择版本，⌘W 关闭。媒体功能无需额外的 GUI 库。命令行可用 `.venv/bin/python -m tidyfiles capabilities --json` 查看实际组件，示例见[媒体任务](TASKS.md#媒体任务)。
+
 ## 终端与 Agent
 
 以下命令在项目目录运行，无需 Tk。第一条只预览，第二条输出 [JSON 任务协议](TASKS.md) 和可用能力。安装后也可在激活的环境里用 `tidyfiles` 替换 `python3 -m tidyfiles`。

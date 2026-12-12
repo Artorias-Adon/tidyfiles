@@ -194,7 +194,7 @@ class ArchiveDialog(tk.Toplevel):
         self.bind("<Escape>", lambda _: self.close())
         if p.aqua:
             self.bind("<Command-w>", lambda _: self.close())
-        self.base = app._options()
+        self.base = replace(app._options(), media=None)
         opts = self.base.archives
         self.password = app.password
         self.cached = app.inventory
@@ -535,6 +535,8 @@ class ArchiveDialog(tk.Toplevel):
             app.password = self.password
             app.inventory = self.cached
             app.extract_var.set(True)
+            app.media = None
+            app._rules_changed()
             app.tab = "files"
             self.close()
             if not app.tools_detected and not app.probe_pending:

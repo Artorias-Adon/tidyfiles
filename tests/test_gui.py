@@ -159,6 +159,79 @@ class WindowTests(Fixtures):
                 self.fail(app.status_detail)
             time.sleep(.01)
 
+    def test_media_virtual_scroll_review_keep_and_queue_round_trip(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("requires Pillow")
+        from tidyfiles.tasks import task_from_options, task_options
+
+        self.root.deiconify()
+        self.root.update_idletasks()
+        for n in range(100):
+            (self.source / f"版本{n:03}.png").write_bytes(self.image)
+        self.wait()
+        app = self.app
+        app.delete_check.invoke()
+        app.media_btn.invoke()
+        dialog = app.media_dialog
+        self.addCleanup(lambda: app.media_dialog and app.media_dialog.close())
+        dialog.variables["convert"].set("JPG")
+        self.wait(lambda: not dialog.busy and bool(dialog.gallery.cache) and not dialog.gallery.pending)
+        self.assertEqual(dialog.counts[1], 100)
+        self.assertLess(len(dialog.gallery.cache), 100)
+        dialog.tabs[1].invoke()
+        gallery = dialog.gallery
+        gallery.move(gallery.total)
+        self.wait(lambda: not gallery.pending)
+        self.assertIn(gallery.items[-1].path, gallery.cache)
+        dialog.toggle(gallery.items[-1])
+        dialog.apply_btn.invoke()
+        self.wait()
+        self.assertFalse(app.delete_var.get() or app.delete_check.enabled)
+        self.assertEqual(app.preview.writes, 99)
+        self.assertFalse(self.output.exists())
+        task = task_from_options(app._options())
+        self.assertEqual(task_options(task).media, app.media)
+        app.tasks[:] = [task]
+        app._edit_task(0)
+        self.wait()
+        self.assertTrue(all(row.action == "convert" for row in app.preview.files))
+        app._clear_rules()
+        self.wait()
+        self.assertIsNone(app.media)
+        self.assertTrue(app.delete_check.enabled)
+
+    def test_media_missing_component_and_cancelled_worker_leave_ui_usable(self):
+        from tidyfiles import media
+        self.root.deiconify()
+        self.root.update_idletasks()
+        (self.source / "样本.png").write_bytes(self.image)
+        self.wait()
+        started, stopped = threading.Event(), threading.Event()
+
+        def slow(settings, entries, files, event, progress):
+            started.set()
+            event.wait(4)
+            stopped.set()
+            return media.Review(settings)
+
+        self.addCleanup(lambda: self.app.media_dialog and self.app.media_dialog.close())
+        with patch("tidyfiles.organizer.inspect_media", side_effect=slow):
+            self.app.media_btn.invoke()
+            self.wait(started.is_set)
+            self.app.media_dialog.close()
+            self.wait(stopped.is_set)
+        with patch("tidyfiles.media._pillow", side_effect=media.Unavailable("缺少 Pillow")):
+            self.app.media_btn.invoke()
+            dialog = self.app.media_dialog
+            self.wait(lambda: not dialog.busy)
+            self.assertIn("Pillow", dialog.empty)
+            self.assertFalse(dialog.apply_btn.enabled)
+            dialog.close()
+        self.assertEqual(self.app.preview.writes, 1)
+        self.assertFalse(self.output.exists())
+
     def test_queue_editor_safe_reload_preview_execution_and_history(self):
         app = self.app
         # A transient queue window needs a mapped owner on Aqua.

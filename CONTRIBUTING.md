@@ -4,8 +4,9 @@ Thanks for taking the time to improve TidyFiles. 中文贡献说明在下方。
 
 ## Development setup
 
-TidyFiles has **no third-party runtime dependencies** – only Python 3.10+ and
-Tkinter. Clone the repository and run the app directly:
+Basic organization needs Python 3.10+ and the desktop needs Tkinter.
+For media tests, optionally install `python -m pip install ".[media]"` and make
+`ffprobe` and `ffmpeg` available on PATH. Clone the repository and run the app directly.
 
 ```bash
 git clone https://github.com/Artorias-Adon/tidyfiles.git
@@ -26,7 +27,8 @@ on Debian/Ubuntu).
 
 - Keep the core engine (`tidyfiles/organizer.py`) independent from the UI.
 - Add or update tests for behaviour changes.
-- Keep the interface usable at the default 1120 × 820 window size.
+- Check the desktop at 1140 × 820, 840 × 510 and high DPI.
+- Keep the agent usable without Tk or a display on Linux ARM64, and check Windows and macOS.
 - For new file extensions, prefer adding them to the existing category table in
   `tidyfiles/categories.py` rather than creating a new near-duplicate category.
 - Include a screenshot for visible UI changes.

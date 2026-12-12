@@ -22,7 +22,7 @@
 
 TidyFiles 是一个**完全本地运行**的桌面文件整理工具。选择一个下载文件夹、截图文件夹或任何杂乱的目录，它会扫描文件、按类型统计，并在你确认后把文件复制或移动到新的分类文件夹中。
 
-没有上传、没有账号、没有第三方 Python 依赖。界面使用 Tkinter。外部 Agent 可直接使用 [JSON 任务协议 v1](TASKS.md)，按需启动，处理完一个任务或一组任务即退出。
+基础整理只需 Python 标准库，界面使用 Tkinter。图片处理可选装 Pillow，视频功能按需调用本机 FFmpeg 工具。无需账号，运行时不上传文件。外部 Agent 可直接使用 [JSON 任务协议 v1](TASKS.md)，处理完一个任务或一组任务即退出。
 
 平台指南提供 [macOS 桌面启动与快捷键](MACOS.md) 和 [树莓派 5 无桌面 Agent 部署与示例](RASPBERRY_PI.md)。
 
@@ -44,6 +44,7 @@ TidyFiles 是一个**完全本地运行**的桌面文件整理工具。选择一
 - **原子复制**：先写临时文件再替换，降低中断导致半截文件的风险。
 - **方案与队列**支持保存、加载、编辑同一份 v1 JSON，按顺序执行、暂停、继续和取消。
 - **内容校验与恢复**会核对普通文件和提取成员的 SHA-256，可按本机执行记录重试失败项或预览撤销移动。
+- **图片与视频**提供相似图片复核、高清推荐、分辨率与视频筛选、拍摄年月和方向归档、静态图片转换及同名字幕与封面归档。
 - **中文界面 + CLI**：桌面使用简单，也方便批处理或接入自动化。
 - **跨平台**：Windows、macOS、Linux；Windows 提供双击启动脚本。
 
@@ -116,6 +117,27 @@ tidyfiles-cli -h   # 始终使用命令行
 <p align="center"><img src="screenshots/duplicates.png" width="920" alt="重复组中选中项和副本的去向"></p>
 
 高级规则和附加来源默认只在本次打开期间有效。需要重复使用时可另存为方案。勾选删除源文件或清理空目录后，执行完成会自动取消相应勾选。
+
+### 图片与视频
+
+只需按后缀整理、批量解压提图时，无需安装媒体组件。要对照图片或转换格式，可在项目目录为启动程序使用的 Python 安装 `python -m pip install ".[media]"`。Windows 也可创建独立环境。已有 `.venv` 时跳过第一行，`start.bat` 优先使用其中带 Tk 的 Python 3.10+。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install ".[media]"
+.\start.bat
+```
+
+视频筛选需要本机 `ffprobe`，视频缩略图另需 `ffmpeg`。请将工具目录加入 PATH。窗口右上方显示组件状态，Agent 可查询 `capabilities --json` 中的 `backends`。媒体功能仅在本地读取文件。
+
+1. 选择来源，勾选要处理的文件类型，打开顶部「图片与视频」。主窗口中的类型及高级筛选仍生效。包内素材请先提取，再把提取结果设为新来源。
+2. **复核相似图片**。开启「查找相似图片并推荐高清版本」，点「相似组」对照缩略图、分辨率和文件大小。点击缩略图查看路径，点文件名或用方向键和空格切换选择。初始全部勾选，取消勾选只会排除该次输出。高清标记按像素数、文件大小排序，无法判断清晰度或内容价值。相似判断可能误报或漏报，永不据此删除。
+3. **筛选与归档**。例如最短边填 1080，横竖图都能入选。可按拍摄年月、横屏/竖屏/方形建立子目录。没有可靠日期时放入「日期未知」。视频可按编码和秒数过滤，开启关联归档后，把同目录的同名字幕、封面等放进视频目录。
+4. **转换与输出**。选择原格式或 JPG、PNG、WebP，点「应用到整理预览」，核对目标和异常，再点「开始整理」。转换保留原件，校正方向，JPG 透明区填白。转换结果不保留原 EXIF 等元数据，跳过动画和多页文件。预览大小显示输入文件大小。点「停用媒体规则」可回到普通整理。
+
+<p align="center"><img src="screenshots/media-review.png" width="920" alt="并排比较相似图片和选择输出版本"></p>
+
+[小窗口与 150% 缩放](screenshots/media-small-150.png) · [转换与拍摄年月归档](screenshots/media-plan.png) · [视频筛选与关联归档](screenshots/media-video.png) · [媒体 JSON 示例与限制](TASKS.md#媒体任务)
 
 ### 方案与队列
 
@@ -298,6 +320,8 @@ tidyfiles/
 │   ├── archives.py          # 包内清单、解压工具与安全提取
 │   ├── archive_jobs.py      # 检测与 ZIP 打包任务
 │   ├── archive_ui.py        # 桌面成员浏览与压缩包工具
+│   ├── media.py             # 图片与视频分析、相似候选、缩略图和格式转换
+│   ├── media_ui.py          # 媒体筛选与缩略图复核窗口
 │   ├── organizer.py         # 扫描、计划、复制/移动、报告
 │   ├── gui.py               # Tkinter 桌面界面
 │   ├── gui_preview.py       # 桌面和 JSON 共用的预览与冲突明细
@@ -342,7 +366,7 @@ python -m unittest discover -s tests -v
 - JSON 报告、设置读写、UTF-8 BOM 兼容、路径截断
 - 桌面端跨包筛选、预览与实际目标一致、过时结果丢弃、进度与取消。可用 `python -m unittest discover -s tests -p test_gui.py -v` 单独复验。窗口测试使用临时数据并隔离用户设置，缺少 Tk 图形环境时自动跳过。
 
-GitHub Actions 会在 Ubuntu 与 Windows、Python 3.10 与 3.12 上运行测试。
+GitHub Actions 在 Ubuntu 与 Windows 测试 Python 3.10 和 3.12，并在 macOS 两种架构和无桌面 Debian ARM64 上回归。媒体测试使用合成样本，缺少可选工具时跳过对应的真实编解码测试。ARM64 先检查无 Tk、无媒体组件的基础安装，再加装可选组件运行媒体测试。
 
 ### 打包 Windows 可执行文件（可选）
 
@@ -383,8 +407,9 @@ pyinstaller --noconfirm --windowed --name TidyFiles `
 **TidyFiles** is a local-first desktop folder organizer built with Python and
 Tkinter. Pick a folder, preview files grouped by type, optionally filter the
 types, then copy or move them into clean category folders. It ships with a GUI
-and a scriptable CLI, has no third-party runtime dependencies, and never
-uploads your data.
+and a scriptable CLI. Basic organization uses only the standard library.
+Optional Pillow and FFmpeg tools enable local media review, conversion
+and video filtering. See [JSON tasks](TASKS.md) for headless agent use.
 
 Highlights: 11 file categories, live preview, copy/move modes, conflict
 policies, atomic copies, JSON reports, Chinese UI, cross-platform support.

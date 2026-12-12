@@ -12,6 +12,7 @@ from .archive_jobs import MODES
 from .archives import MAX_BYTES, MAX_DEPTH, MAX_MEMBERS, MAX_NESTED, TOOL_LABELS, ArchiveOptions, find_7zip, find_bsdtar
 from .categories import CATEGORIES, CATEGORY_BY_KEY
 from .gui_preview import Options
+from .media import FORMATS, KINDS, SHAPES, Media, backends
 from .organizer import ConflictPolicy
 from .paths import resolve_path
 from .rules import DUPLICATES, Rules, subpath
@@ -58,6 +59,12 @@ SCHEMA = {
         flat=FLAG, extract=FLAG, archive_tool={**TEXT, "enum": list(TOOL_LABELS), "default": "auto"},
         conflict={**TEXT, "enum": [policy.value for policy in ConflictPolicy], "default": "skip"},
         delete_source=FLAG, cleanup_empty=FLAG, record=FLAG,
+        media=_object(kind={**TEXT, "enum": list(KINDS), "default": "images"},
+                      min_width=NUMBER, min_height=NUMBER, min_short_edge=NUMBER,
+                      max_width=NUMBER, max_height=NUMBER,
+                      orientation={**TEXT, "enum": list(SHAPES)}, by_orientation=FLAG, by_date=FLAG,
+                      similar=FLAG, thumbnails=FLAG, convert={**TEXT, "enum": list(FORMATS)},
+                      min_seconds=NUMBER, max_seconds=NUMBER, codecs=_list(), companions=FLAG, exclude=_list()),
         archives=_object(depth={"type": "integer", "minimum": 1, "maximum": MAX_DEPTH, "default": 1},
                          only={"type": "boolean", "description": "Exclude ordinary files. Defaults true for members or suffixes."},
                          ignore_junk=FLAG, suffixes=_list(),
@@ -165,9 +172,12 @@ def task_options(task: dict, config_path: Path | None = None) -> Options:
         raise ValueError("cleanup_empty requires recursive=true")
     if "width" in task.get("rename", {}) and "start" not in task["rename"]:
         raise ValueError("rename.width requires rename.start")
+    media = Media.parse(task["media"]) if "media" in task else None
+    if media and (task.get("delete_source") or task.get("extract")):
+        raise ValueError("媒体任务保留原件，不能同时启用删除或解压。请分两次运行。")
     return Options(
         source=task["sources"][0], extra_sources=tuple(task["sources"][1:]), destination=task.get("destination", ""),
-        archives=archives,
+        archives=archives, media=media,
         recursive=task.get("recursive", True), extract=task.get("extract", False),
         tool=task.get("archive_tool", "auto"), seven_zip="", categorized=not task.get("flat", False),
         selected=frozenset(task.get("types", CATEGORY_BY_KEY)), filter_flat=True,
@@ -188,6 +198,8 @@ def task_from_options(options):
         task["types"] = sorted(options.selected)
     if options.delete_source:
         task["delete_source"] = True
+    if options.media:
+        task["media"] = options.media.config()
     if options.extract:
         a = options.archives
         archive = dict(depth=a.depth, only=a.only, ignore_junk=a.ignore_junk)
@@ -241,13 +253,29 @@ def capabilities():
                     "Copies, extracted archives, overwrites and directory cleanup are irreversible.",
             "control": "--control FILE (outside input/output): pause, resume or cancel during execution. SIGINT cancels.",
             "progress": {"stderr": "UTF-8 JSON Lines, with --progress",
-                         "events": ["scan", "plan", "record", "execute", "transfer", "task_done", "paused", "resumed"],
+                         "events": ["scan", "plan", "media", "record", "execute", "transfer", "task_done", "paused", "resumed"],
                          "fields": "index (zero-based), tasks, done, total, status, run_id when applicable"},
             "results": "results[] by index. history --details: status, written, deleted, sha256, "
                        "undoable, undone, retryable. unconfirmed requires manual review.",
             "example": {"version": 1, "operation": "history", "run_id": "0" * 32},
         },
         "archive_examples": EXAMPLES,
+        "media_examples": [
+            {**EXAMPLE, "media": {"similar": True, "by_date": True, "thumbnails": True}},
+            {**EXAMPLE, "media": {"min_short_edge": 1080, "by_orientation": True, "convert": "webp"}},
+            {**EXAMPLE, "media": {"kind": "videos", "min_seconds": 10, "codecs": ["h264", "hevc"],
+                                  "companions": True, "thumbnails": True}},
+        ],
+        "media": {
+            "operation": "organize", "scope": "Ordinary media files only. No extract or delete_source. "
+            "Only matching videos bring same-directory subtitles and covers with companions=true.",
+            "requirements": "Images: pillow. Videos: ffprobe. Optional video thumbnails: ffmpeg.",
+            "review": "Use --preview --details. file.media has dimensions, codec, seconds, captured, "
+                      "similar_group, recommended. Grouping never suppresses a file. Set media.exclude to "
+                      "source paths, then preview again. thumbnails=true includes small base64 PNGs.",
+            "filters": "Inclusive pixels and seconds. 0 = unrestricted. min_short_edge ignores rotation. "
+                       "Unknown capture dates go into 日期未知. Video-only fields apply to videos only.",
+        },
         "archive_operations": {
             "archive_list": "Read-only. Use --details [--offset N] for source and member paths.",
             "archive_test": "Preview lists headers. --execute checks every payload without publishing files.",
@@ -261,6 +289,7 @@ def capabilities():
         },
         "types": {c.key: {"folder": c.folder, "extensions": sorted(c.extensions)} for c in CATEGORIES},
         "backends": {
+            **backends(),
             "builtin": {"available": True, "formats": ["zip", "tar", "tar.gz", "tgz", "tar.bz2",
                                                       "tbz2", "tar.xz", "txz"]},
             "bsdtar": {"available": bool(tar and seven_zip), "bsdtar": tar, "seven_zip": bool(seven_zip),

@@ -30,6 +30,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+media = ["Pillow>=10"]
 dev = ["pyinstaller>=6.0"]
 
 [project.scripts]

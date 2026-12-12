@@ -28,6 +28,7 @@ from .archives import (
     check_cancel, extract_archive, inspect_archive,
 )
 from .categories import CATEGORIES, CATEGORY_BY_KEY, Category, category_for
+from .media import Media, Review, convert, inspect_media
 from .paths import history_dir, reports_dir, reservation_key, resolve_path
 from .rules import Rules, duplicates, split_name
 
@@ -131,6 +132,7 @@ class PlannedOutput:
     target: Path
     category: Category
     size: int
+    convert: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +163,7 @@ class Plan:
     retain: frozenset[Path] = frozenset()
     output_dirs: frozenset[Path] = frozenset()
     cleanup_ids: dict[Path, tuple[int, int]] = field(default_factory=dict)
+    media: Review | None = None
 
     @property
     def total_size(self) -> int:
@@ -418,6 +421,8 @@ class Organizer:
         archives: ArchiveOptions = ArchiveOptions(),
         password: bytes | None = None,
         rules: Rules | None = None,
+        media: Media | None = None,
+        media_progress: Callable | None = None,
         filter_flat: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> Plan:
@@ -456,6 +461,14 @@ class Organizer:
             elif not (extract and archives.only) and matches(entry):
                 candidates.append(entry)
                 ordinary.append(entry)
+        review = None
+        if media:
+            if extract:
+                raise OrganizerError("请先提取压缩包，再对提取目录应用媒体规则。")
+            review = inspect_media(media, ordinary, scan.files, cancel_event, media_progress)
+            ordinary = [entry for entry in ordinary if review.selected(entry.source)
+                        and not review.items[entry.source].owner]
+            candidates = ordinary
         skipped = duplicates(ordinary, rules.deduplicate, cancel_event)
         index = 0
 
@@ -466,6 +479,7 @@ class Organizer:
             return PlannedOutput(member, target, category, size)
 
         planned: list[PlannedFile] = []
+        video_targets = {}
         for entry in candidates:
             check_cancel(cancel_event)
             if extract and archive_candidate(entry.source):
@@ -483,10 +497,30 @@ class Organizer:
                 planned.append(PlannedFile(entry, destination_path, tuple(outputs), archive))
             elif entry.source not in skipped:
                 output = output_for(entry.source, entry.category, entry.size)
+                if review:
+                    info = review.items[entry.source]
+                    target = output.target.parent / info.folder / output.target.name
+                    if info.convert:
+                        target = target.with_suffix("." + info.convert)
+                    output = replace(output, target=target, convert=info.convert)
+                    if info.kind == "videos":
+                        video_targets[entry.source] = target
                 planned.append(PlannedFile(entry, output.target.parent, (output,)))
 
+        if review and media.companions:
+            for entry in scan.files:
+                check_cancel(cancel_event)
+                info = review.items.get(entry.source)
+                if not info or info.owner not in video_targets or not review.selected(entry.source):
+                    continue
+                video = video_targets[info.owner]
+                suffix = entry.source.name[len(info.owner.stem):]
+                target = video.with_name(video.stem + suffix)
+                output = PlannedOutput(None, target, entry.category, entry.size)
+                planned.append(PlannedFile(entry, video.parent, (output,)))
+
         output_dirs = set()
-        if rules.folders:
+        if rules.folders or review:
             # A custom folder can itself be another file's name in flat mode.
             for item in planned:
                 for output in item.outputs:
@@ -503,6 +537,7 @@ class Organizer:
             protected_sources=scan.protected_sources,
             roots=scan.roots or (scan.source,),
             duplicates=skipped,
+            media=review,
             output_dirs=frozenset(output_dirs),
         )
 
@@ -587,8 +622,10 @@ class Organizer:
                     status = "copied" if complete else "skipped"
                     message = {"skip": "按设置略过同名文件", "in_place": "文件已在目标位置",
                                "renamed": "目标已存在，已自动重命名", "overwrite": "已覆盖同名文件"}.get(resolution, "")
+                    if complete and item.outputs[0].convert:
+                        message = f"已转换为 {item.outputs[0].convert.upper()}。{message}"
 
-                if operation is Operation.MOVE and complete and source in plan.retain:
+                if operation is Operation.MOVE and complete and (plan.media or source in plan.retain):
                     message += " 预览时未计划删除，已保留原包。" if item.archive else " 预览时未计划删除，已保留原件。"
                 elif operation is Operation.MOVE and complete:
                     check_cancel(cancel_event)
@@ -722,6 +759,8 @@ class Organizer:
             "source": str(plan.source),
             "sources": [str(path) for path in plan.roots],
             "duplicates": [{"source": str(k), "kept": str(v)} for k, v in plan.duplicates.items()],
+            "media_issues": [{"source": str(path), "code": code, "message": message}
+                             for path, (code, message) in plan.media.issues.items()] if plan.media else [],
             "removed_dirs": [str(path) for path in result.removed_dirs],
             "cleanup_issues": [{"path": str(issue.path), "message": issue.message}
                                for issue in result.cleanup_issues],
@@ -864,11 +903,23 @@ def _transfer_output(
     target, resolution = targets.choose(item, output, conflict, event)
     digest = ""
     if resolution not in {"skip", "in_place"}:
-        digest = staged_digest or file_hash(source, event)
-        _atomic_copy(source, target, event, overwrite=resolution == "overwrite",
-                     digest=digest,
-                     expected=targets.overwrites.get(target) if targets.overwrites else None,
-                     staged_size=output.size if output.member is not None else None)
+        expected = targets.overwrites.get(target) if targets.overwrites else None
+        overwrite = resolution == "overwrite"
+        if output.convert:
+            temp = tempfile.NamedTemporaryFile(dir=directory, prefix=".tidyfiles-", suffix=".part", delete=False)
+            partial = Path(temp.name)
+            try:
+                with temp as handle:
+                    convert(source, handle, output.convert, event)
+                digest = file_hash(partial, event)
+                _atomic_copy(partial, target, event, overwrite=overwrite, expected=expected,
+                             digest=digest, staged_size=partial.stat().st_size)
+            finally:
+                partial.unlink(missing_ok=True)
+        else:
+            digest = staged_digest or file_hash(source, event)
+            _atomic_copy(source, target, event, overwrite=overwrite, expected=expected, digest=digest,
+                         staged_size=output.size if output.member is not None else None)
         targets.reserve(target)
         verify_hash(target, digest, event)
     return target, resolution, digest

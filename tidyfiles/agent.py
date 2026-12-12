@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import signal
@@ -19,6 +20,7 @@ from .archive_jobs import compress, prepare
 from .archives import TransferCancelled, check_cancel
 from .gui_preview import build_preview, scan
 from .history import identifier, journal, undo
+from .media import thumbnail
 from .paths import history_dir
 from .organizer import ConflictPolicy, Organizer, OrganizerError, stamp
 from .recovery import restrict, restrict_batch, snapshot
@@ -115,9 +117,14 @@ def _plan_id(task, view, cancel):
 
     plan = view.plan
     add(VERSION, task, plan.roots, plan.destination)
+    if plan.media:
+        for path, issue in plan.media.issues.items():
+            add(path, issue)
     for item in plan.files:
         check_cancel(cancel)
         entry = item.entry
+        if plan.media:
+            add(plan.media.items[entry.source].details())
         add(entry.source, entry.size, entry.mtime_ns, (plan.source_stamps or {}).get(entry.source),
             view.retained.get(entry.source), item.archive.backend if item.archive else None)
     for row in view.files:
@@ -131,15 +138,26 @@ def _plan_id(task, view, cancel):
 
 def _details(view, result, delete):
     plan = view.plan
+    review = plan.media
+    if review:
+        for path, (code, message) in review.issues.items():
+            yield dict(kind="media_issue", source=str(path), code=code, message=message[:500])
     for path, kept in plan.duplicates.items():
         yield {"kind": "duplicate", "source": str(path), "kept": str(kept)}
     if result is None:
         for row in view.files:
             source = row.item.entry.source
+            extra = {}
+            if review:
+                info = review.items[source]
+                extra["media"] = info.details()
+                if review.options.thumbnails and not info.owner:
+                    extra["_thumbnail"] = info
             yield {"kind": "file", "source": str(source),
                    "member": str(row.output.member) if row.output.member else None,
                    "target": str(row.target), "action": row.action, "bytes": row.output.size,
-                   "category": row.output.category.key, "delete_if_complete": delete and source not in view.retained}
+                   "category": row.output.category.key, "delete_if_complete": delete and source not in view.retained,
+                   **extra}
         for row in view.packages:
             yield {"kind": "archive", "source": str(row.source), "action": row.action,
                    "backend": row.values[1], "message": row.note,
@@ -148,9 +166,11 @@ def _details(view, result, delete):
             yield {"kind": "directory", "source": str(path), "action": "remove_if_empty"}
     else:
         for item in result.outcomes:
+            extra = {"media": review.items[item.source].details()} if review else {}
             yield {"kind": "source", "source": str(item.source), "target": str(item.target),
                    "status": item.status, "deleted": item.deleted, "written": item.written,
-                   "sha256": item.sha256 or None, "overwritten": item.overwritten, "message": item.message[:500]}
+                   "sha256": item.sha256 or None, "overwritten": item.overwritten, "message": item.message[:500],
+                   **extra}
             for member in item.members:
                 yield {"kind": "member", "source": str(item.source), "member": str(member.member),
                        "target": str(member.target), "status": member.status, "sha256": member.sha256 or None,
@@ -160,6 +180,9 @@ def _details(view, result, delete):
 
 
 def _issues(inventory, view, result):
+    if view.plan.media:
+        for path, (code, message) in view.plan.media.issues.items():
+            yield code, path, message
     for issue in inventory.result.issues:
         yield "scan_issue", issue.path, issue.message
     if result is None:
@@ -177,13 +200,21 @@ def _issues(inventory, view, result):
             yield "cleanup_failed", issue.path, issue.message
 
 
-def _bounded_details(rows, limit, offset=0):
+def _bounded_details(rows, limit, offset=0, cancel=None):
     # Keep whole rows, accounting for UTF-8, JSON escaping and array delimiters.
     details = []
     remaining = MAX_DETAIL_BYTES - 2
     for row in islice(rows, offset, None):
+        if len(details) == limit:
+            return details, True
+        if info := row.pop("_thumbnail", None):
+            try:
+                png = thumbnail(info, 128, cancel)
+                row["media"]["thumbnail_png"] = base64.b64encode(png).decode("ascii")
+            except (OSError, ValueError, SyntaxError, KeyError, TypeError) as exc:
+                row["media"]["thumbnail_error"] = str(exc)[:300]
         cost = len(_encode(row)) + (1 if details else 0)
-        if len(details) == limit or cost > remaining:
+        if cost > remaining:
             return details, True
         details.append(row)
         remaining -= cost
@@ -201,8 +232,15 @@ def _outcome(args, inventory, view, result, delete, plan_id, confirm):
         "cleanup_candidates": len(plan.cleanup), "errors": 0,
     }
     completed = view.writes
+    if review := plan.media:
+        summary.update(similar_groups=review.groups, media_filtered=review.filtered,
+                       media_excluded=sum(not review.selected(p) for p in review.items),
+                       conversions=sum(bool(r.output.convert) for r in view.files))
     if result is not None:
         completed = sum(item.written for item in result.outcomes)
+        if review:
+            summary["converted"] = sum(item.written for item in result.outcomes
+                                       if review.items[item.source].convert)
         summary.update(written=completed, copied=result.copied, moved=result.moved,
                        verified=sum(bool(item.sha256) and item.written for item in result.outcomes if not item.members)
                                 + sum(bool(m.sha256) for item in result.outcomes for m in item.members),
@@ -230,7 +268,7 @@ def _outcome(args, inventory, view, result, delete, plan_id, confirm):
         args.collect.append(_details(view, result, delete))
     elif args.details:
         payload["details"], payload["truncated"] = _bounded_details(
-            _details(view, result, delete), args.limit, args.offset)
+            _details(view, result, delete), args.limit, args.offset, args.cancel)
     return payload
 
 
@@ -385,7 +423,7 @@ def _prepare(work, cancel, password, progress, retry, reserved):
         def recovery(plan):
             return restrict(plan, retry, work.index, work.pending, problems, cancel)
     work.view = build_preview(engine, options, inventory, destination, cancel, desktop=False,
-                              password=password, recovery=recovery, reserved=reserved)
+                              password=password, recovery=recovery, reserved=reserved, media_progress=progress)
     if problems:
         inventory.result = replace(inventory.result, issues=inventory.result.issues + tuple(problems))
     work.inventory = inventory
@@ -432,7 +470,7 @@ def _combined(args, works, results, token, confirm, cancelled):
             for work, items in zip(works, args.collect):
                 for row in items:
                     yield dict(row, index=work.index)
-        rows, more = _bounded_details(details(), args.limit, args.offset)
+        rows, more = _bounded_details(details(), args.limit, args.offset, args.cancel)
         payload.update(details=rows, truncated=more)
     return payload
 
@@ -573,6 +611,7 @@ def _queue(task, args, config, cancel, progress, password, stack, retry=None):
 
 
 def dispatch(task, args, config, cancel, progress, password=None):
+    args.cancel = cancel
     if not isinstance(task, dict) or not isinstance(task.get("operation", ""), str):
         raise ValueError("Expected a JSON task object")
     operation = task.get("operation", "organize")

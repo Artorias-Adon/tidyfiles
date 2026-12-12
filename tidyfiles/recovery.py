@@ -17,6 +17,8 @@ def snapshot(task, view=None, batch=None, *, plan=None):
     config = dict(task, sources=[str(resolve_path(s)) for s in task["sources"]])
     if "destination" in config:
         config["destination"] = str(resolve_path(config["destination"]))
+    if "exclude" in task.get("media", {}):
+        config["media"] = dict(task["media"], exclude=[str(resolve_path(p)) for p in task["media"]["exclude"]])
     if "members" in task.get("archives", {}):
         members = [dict(m, source=str(resolve_path(m["source"]))) for m in task["archives"]["members"]]
         config["archives"] = dict(task["archives"], members=members)

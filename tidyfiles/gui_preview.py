@@ -9,6 +9,7 @@ from threading import Event
 
 from .archives import ArchiveOptions, check_cancel
 from .categories import CATEGORIES
+from .media import Media
 from .organizer import (
     ConflictPolicy, Organizer, OrganizerError, Plan, PlannedFile, PlannedOutput,
     ScanResult, _check_directory, _Targets, empty_candidates, stamp,
@@ -34,6 +35,7 @@ class Options:
     filter_flat: bool = False
     config_path: Path | None = None
     archives: ArchiveOptions = ArchiveOptions()
+    media: Media | None = None
 
 
 @dataclass(slots=True)
@@ -85,6 +87,7 @@ def scan(organizer: Organizer, options: Options, cached: Inventory | None,
 
 
 ACTIONS = {
+    "convert": "转换",
     "renamed": "重命名", "overwrite": "覆盖", "skip": "跳过", "in_place": "已在原位",
     "error": "不可用", "blocked": "中止", "copy": "复制", "extract": "提取",
 }
@@ -121,6 +124,12 @@ class FileRow:
         if self.output.member:
             source += f"  ›  {self.output.member}"
         note = self.error or NOTES.get(self.action, "")
+        if plan.media:
+            info = plan.media.items[self.item.entry.source]
+            meta = f"关联 {info.owner.name}" if info.owner else f"{info.width} × {info.height} · {info.codec.upper()}"
+            if info.convert:
+                meta += " → " + info.convert.upper()
+            note = " · ".join(filter(None, (meta, note)))
         return source, str(self.target), note
 
 
@@ -188,14 +197,14 @@ def _desktop_skips(preview: Preview, inventory: Inventory) -> dict[Path, list[Pa
 
 def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
                   destination: Path, cancel: Event, *, desktop: bool = True, password=None,
-                  recovery=None, reserved=()) -> Preview:
+                  recovery=None, reserved=(), media_progress=None) -> Preview:
     """Resolve one shared plan. Agent runs can omit display-only rows and duplicate groups."""
     plan = organizer.build_plan(
         inventory.result, destination, categorized=options.categorized,
         selected_categories=options.selected, extract=options.extract,
         archive_tool=options.tool, seven_zip=options.seven_zip,
         rules=options.rules, filter_flat=options.filter_flat, cancel_event=cancel,
-        archives=options.archives, password=password,
+        archives=options.archives, password=password, media=options.media, media_progress=media_progress,
     )
     if options.config_path:
         plan = replace(plan, protected_sources=plan.protected_sources | {options.config_path})
@@ -205,6 +214,14 @@ def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
         plan = recovery(plan)
     preview = Preview(plan, options.conflict)
     groups = _desktop_skips(preview, inventory) if desktop else {}
+    if plan.media:
+        for item in plan.files:
+            preview.retained[item.entry.source] = "保留原件"
+        if desktop:
+            for path, (_, message) in plan.media.issues.items():
+                preview.skipped.append(InfoRow((path.name, str(path.parent), message, "—", "异常"),
+                                                path, None, message, "error"))
+                preview.retained[path] = "保留原件"
 
     # Use the engine's resolver and the same reservation order as execution.
     targets = _Targets(plan.protected_sources, directories=plan.output_dirs)
@@ -238,7 +255,7 @@ def build_preview(organizer: Organizer, options: Options, inventory: Inventory,
                     target, action, error_text = output.target, "error", str(error)
                     blocked = True
             if action == "normal":
-                action = "extract" if archive else "copy"
+                action = "extract" if archive else "convert" if output.convert else "copy"
             row = FileRow(item, output, target, action, error_text)
             preview.files.append(row)
             if desktop:

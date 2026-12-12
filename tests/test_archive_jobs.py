@@ -71,7 +71,9 @@ class ArchiveJobs(unittest.TestCase):
                    str(config) if private is not None else "-", "--json", "--details", *args]
         if private is not None:
             command.append("--password-stdin")
-        child = subprocess.run(command, input=data if private is None else private, capture_output=True, timeout=15)
+        env = dict(os.environ, HOME=str(self.root), APPDATA=str(self.root), XDG_DATA_HOME=str(self.root))
+        child = subprocess.run(command, input=data if private is None else private, capture_output=True,
+                               timeout=15, env=env)
         self.assertNotIn(PRIVATE, child.stdout + child.stderr)
         self.assertEqual(child.returncode, code, child.stdout.decode(errors="replace") + repr(child.stderr))
         return json.loads(child.stdout)
