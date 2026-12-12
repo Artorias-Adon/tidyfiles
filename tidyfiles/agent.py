@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Non-interactive UTF-8 CLI. Only main writes stdout, once per invocation."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import signal
+import sys
+import threading
+from itertools import islice
+from pathlib import Path
+
+from .archives import TransferCancelled, check_cancel
+from .gui_preview import build_preview, scan
+from .organizer import ConflictPolicy, Organizer, OrganizerError, stamp
+from .tasks import EXIT_CODES, VERSION, capabilities, task_options
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def arguments(argv):
+    parser = Parser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("-h", "--help", action="store_true")
+    if argv[0] == "run":
+        parser.add_argument("--config", action="append")
+        modes = parser.add_mutually_exclusive_group()
+        modes.add_argument("--execute", action="store_true")
+        modes.add_argument("--preview", action="store_true")
+        parser.add_argument("--confirm")
+        parser.add_argument("--progress", action="store_true")
+        parser.add_argument("--details", action="store_true")
+        parser.add_argument("--limit", type=int, default=100)
+    args = parser.parse_args(argv[1:])
+    if argv[0] == "run" and not args.help:
+        if not args.config or len(args.config) != 1:
+            raise ValueError("Specify exactly one --config FILE or --config -")
+        if not 1 <= args.limit <= 1000:
+            raise ValueError("--limit must be between 1 and 1000")
+        if args.confirm is not None and not args.execute:
+            raise ValueError("--confirm requires --execute")
+    return args
+
+
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _invalid_constant(value):
+    raise ValueError(f"Invalid JSON number: {value}")
+
+
+def _emit(payload, stream):
+    line = json.dumps({"version": VERSION, **payload}, ensure_ascii=False, separators=(",", ":"))
+    stream.buffer.write((line + "\n").encode("utf-8", "backslashreplace"))
+    stream.buffer.flush()
+
+
+def _error(status, code, message):
+    return {"status": status, "error": {"code": code, "message": str(message)[:600]}}
+
+
+def _plan_id(task, view, cancel):
+    # Stream a canonical snapshot instead of constructing another unbounded manifest.
+    digest = hashlib.sha256()
+
+    def add(*fields):
+        digest.update(json.dumps(fields, default=str, sort_keys=True).encode("ascii"))
+        digest.update(b"\n")
+
+    plan = view.plan
+    add(VERSION, task, plan.roots, plan.destination)
+    for item in plan.files:
+        check_cancel(cancel)
+        entry = item.entry
+        add(entry.source, entry.size, entry.mtime_ns, (plan.source_stamps or {}).get(entry.source),
+            view.retained.get(entry.source), item.archive.backend if item.archive else None)
+    for row in view.files:
+        add(row.item.entry.source, row.output.member, row.output.size, row.target, row.action,
+            plan.overwrites.get(row.target))
+    for path in plan.cleanup:
+        add(path, stamp(path.lstat()))
+    return digest.hexdigest()
+
+
+def _details(view, result, delete):
+    plan = view.plan
+    for path, kept in plan.duplicates.items():
+        yield {"kind": "duplicate", "source": str(path), "kept": str(kept)}
+    if result is None:
+        for row in view.files:
+            source = row.item.entry.source
+            yield {"kind": "file", "source": str(source),
+                   "member": str(row.output.member) if row.output.member else None,
+                   "target": str(row.target), "action": row.action, "bytes": row.output.size,
+                   "category": row.output.category.key, "delete_if_complete": delete and source not in view.retained}
+        for row in view.packages:
+            yield {"kind": "archive", "source": str(row.source), "action": row.action,
+                   "backend": row.values[1], "message": row.note,
+                   "delete_if_complete": delete and row.source not in view.retained}
+        for path in plan.cleanup:
+            yield {"kind": "directory", "source": str(path), "action": "remove_if_empty"}
+    else:
+        for item in result.outcomes:
+            yield {"kind": "source", "source": str(item.source), "target": str(item.target),
+                   "status": item.status, "deleted": item.deleted, "written": item.written,
+                   "message": item.message[:500]}
+            for member in item.members:
+                yield {"kind": "member", "source": str(item.source), "member": str(member.member),
+                       "target": str(member.target), "status": member.status, "message": member.message}
+        for path in result.removed_dirs:
+            yield {"kind": "directory", "source": str(path), "status": "removed"}
+
+
+def _issues(inventory, view, result):
+    for issue in inventory.result.issues:
+        yield "scan_issue", issue.path, issue.message
+    if result is None:
+        for row in view.files:
+            if row.action == "error":
+                yield "target_error", row.target, row.error
+        for item in view.plan.files:
+            if item.archive and item.archive.error:
+                yield "archive_error", item.entry.source, item.archive.error
+    else:
+        for item in result.outcomes:
+            if item.status == "failed":
+                yield "transfer_failed", item.source, item.message
+        for issue in result.cleanup_issues:
+            yield "cleanup_failed", issue.path, issue.message
+
+
+def _outcome(args, inventory, view, result, delete, plan_id, confirm):
+    plan = view.plan
+    summary = {
+        "scanned": len(inventory.result.files), "planned_sources": len(plan.files),
+        "selected": len(view.files), "selected_bytes": view.size, "archives": len(view.packages),
+        "duplicates": len(plan.duplicates), "conflicts": len(view.conflicts),
+        "will_write": view.writes, "will_skip": len(view.files) - view.writes,
+        "will_delete": sum(delete and item.entry.source not in view.retained for item in plan.files),
+        "cleanup_candidates": len(plan.cleanup), "errors": 0,
+    }
+    completed = view.writes
+    if result is not None:
+        completed = sum(item.written for item in result.outcomes)
+        summary.update(written=completed, copied=result.copied, moved=result.moved,
+                       extracted_archives=result.extracted, skipped_sources=result.skipped,
+                       skipped_members=sum(m.status == "skipped" for item in result.outcomes for m in item.members),
+                       failed_sources=result.failed, deleted=sum(item.deleted for item in result.outcomes),
+                       removed_dirs=len(result.removed_dirs))
+    issues = []
+    for code, path, message in _issues(inventory, view, result):
+        summary["errors"] += 1
+        if len(issues) < 10:
+            issues.append({"code": code, "path": str(path), "message": message[:500]})
+    status = "ok"
+    if result and result.cancelled:
+        status = "cancelled"
+    elif issues:
+        status = "partial" if completed else "failed"
+    payload = {"status": status, "mode": "execute" if result else "preview",
+               "destination": str(plan.destination), "plan_id": plan_id,
+               "requires_confirmation": confirm, "summary": summary, "issues": issues}
+    if args.details:
+        rows = list(islice(_details(view, result, delete), args.limit + 1))
+        payload.update(details=rows[:args.limit], truncated=len(rows) > args.limit)
+    return payload
+
+
+def run(args, cancel):
+    def progress(phase, **values):
+        if args.progress:
+            _emit({"event": phase, **values}, sys.stderr)
+
+    path = args.config[0]
+    config = None if path == "-" else Path(path).resolve()
+    try:
+        data = config.read_bytes() if config else sys.stdin.buffer.read()
+        task = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_object, parse_constant=_invalid_constant)
+    except (OSError, ValueError, RecursionError) as error:
+        return _error("invalid", "invalid_config", error)
+    options = task_options(task, config)
+    confirm = options.delete_source or options.rules.cleanup_empty or options.conflict is ConflictPolicy.OVERWRITE
+    if args.execute and confirm and not args.confirm:
+        return _error("invalid", "confirmation_required", "Preview first, then use --execute --confirm PLAN_ID")
+    engine = Organizer()
+    progress("scan")
+    inventory, destination = scan(engine, options, None, cancel)
+    progress("plan", scanned=len(inventory.result.files))
+    view = build_preview(engine, options, inventory, destination, cancel)
+    plan_id = _plan_id(task, view, cancel)
+    check_cancel(cancel)
+    result = None
+    if args.execute:
+        if args.confirm is not None and args.confirm != plan_id:
+            return _error("invalid", "stale_plan", "Plan changed. Review a new preview before execution.")
+        progress("execute", total=len(view.plan.files))
+        try:
+            result = engine.execute(
+                view.plan, delete_source=options.delete_source, conflict=options.conflict,
+                cancel_event=cancel, save_report=False,
+                progress=lambda event: progress("transfer", done=event.done, total=event.total,
+                                                status=event.outcome.status),
+            )
+        except OrganizerError as error:
+            return _error("failed", "execution_failed", error)
+    return _outcome(args, inventory, view, result, options.delete_source, plan_id, confirm)
+
+
+def main(argv):
+    cancel = threading.Event()
+    previous = signal.signal(signal.SIGINT, lambda *_: cancel.set())
+    try:
+        try:
+            args = arguments(argv)
+        except ValueError as error:
+            payload = _error("invalid", "invalid_arguments", error)
+        else:
+            if argv[0] == "capabilities" or args.help:
+                payload = {"status": "ok", **capabilities()}
+            else:
+                payload = run(args, cancel)
+    except (TransferCancelled, KeyboardInterrupt):
+        payload = _error("cancelled", "cancelled", "Cancelled")
+    except (ValueError, OrganizerError, OverflowError, RecursionError) as error:
+        payload = _error("invalid", "invalid_task", error)
+    except OSError as error:
+        payload = _error("failed", "io_error", error)
+    except Exception as error:
+        payload = _error("failed", "internal_error", error)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    _emit(payload, sys.stdout)
+    return EXIT_CODES[payload["status"]]

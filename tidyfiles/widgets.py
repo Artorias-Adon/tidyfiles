@@ -380,14 +380,22 @@ class FileTable(tk.Canvas):
 
     def _columns(self, w):
         p = self.p
+        if self.tab == "duplicates":
+            if w < p(550):
+                return ("重复组", "文件名", "所在目录", "处理"), (0.24, 0.30, 0.31, 0.15)
+            return ("重复组", "文件名", "所在目录", "大小", "处理"), (0.19, 0.25, 0.32, 0.13, 0.11)
+        if self.tab == "cleanup":
+            return ("空目录", "位置", "清理条件", "处理"), (0.27, 0.24, 0.34, 0.15)
         if self.tab == "packages":
             return ("压缩包", "解压工具", "选中 / 全部", "检查结果"), (0.32, 0.22, 0.19, 0.27)
         if self.tab == "categories":
             return ("文件类型", "已选文件", "其中包内", "合计大小"), (0.34, 0.22, 0.22, 0.22)
         dest = "原因 / 预计位置" if self.tab == "skipped" else "预计输出"
         if w < p(550):
+            if self.tab in ("files", "conflicts"):
+                return ("原文件名", dest, "处理"), (0.37, 0.48, 0.15)
             return ("文件名", "来自", dest, "处理"), (0.28, 0.24, 0.32, 0.16)
-        return ("文件名", "来自", dest, "大小", "处理"), (0.26, 0.22, 0.28, 0.13, 0.11)
+        return ("原文件名", "来自", dest, "大小", "处理"), (0.25, 0.19, 0.32, 0.13, 0.11)
 
     def _paint(self):
         self._paint_id = None
@@ -420,14 +428,18 @@ class FileTable(tk.Canvas):
                     self.create_rectangle(1, y, w-1, y+line-1, outline="#98ADFC")
             self.create_line(p(14), y+line-1, w, y+line-1, fill="#ECF0F5")
             values = row.cells(self.plan)
-            if len(values) > len(shares):
+            if len(shares) == 3:
+                values = (values[0], values[2], values[-1])
+            elif len(values) > len(shares):
                 values = (*values[:3], values[-1])
             cy = y+line/2
             glyph, color = "file", MUTED
             if self.tab == "packages":
                 glyph = "archive"
-            elif self.tab == "categories":
+            elif self.tab in ("categories", "cleanup"):
                 glyph = "folder"
+            elif self.tab == "duplicates":
+                color = SUCCESS if row.action == "kept" else FAINT
             elif getattr(row, "output", None) and row.output.category.key == "images":
                 glyph, color = "image", ACCENT
             if row.action == "error":
@@ -436,9 +448,13 @@ class FileTable(tk.Canvas):
             for i, text in enumerate(values):
                 x = starts[i] + p(37 if i == 0 else 6)
                 color = TEXT if i in (0, 2) else MUTED
+                if self.tab == "duplicates":
+                    color = (SUCCESS if i == 0 else TEXT) if row.action == "kept" else MUTED
+                if i == (1 if len(shares) == 3 else 2) and self.tab == "files" and row.target.name != values[0]:
+                    color = ACCENT
                 if i == len(values)-1 and row.action:
                     color = {"renamed": WARNING, "overwrite": DANGER, "error": DANGER,
-                             "copy": SUCCESS, "extract": SUCCESS}.get(row.action, MUTED)
+                             "kept": SUCCESS, "copy": SUCCESS, "extract": SUCCESS}.get(row.action, MUTED)
                 font = p.fonts["small"]
                 self.create_text(x, cy, anchor="w", fill=color, font=font,
                                  text=fit(text, font, starts[i+1]-x-p(6)))

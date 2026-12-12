@@ -37,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tidyfiles",
         description="按文件类型扫描并整理文件夹。默认复制文件，不会改动原件。",
+        epilog="JSON 任务：tidyfiles capabilities --json 或 tidyfiles run --config task.json --json",
     )
     parser.add_argument("-s", "--source", help="要整理的源文件夹")
     parser.add_argument(
@@ -150,6 +151,10 @@ def _print_plan(plan, scan, conflict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _configure_output()
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("run", "capabilities"):
+        from .agent import main as agent_main
+        return agent_main(argv)
     parser = build_parser()
     args = parser.parse_args(argv)
 

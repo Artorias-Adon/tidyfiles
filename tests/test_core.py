@@ -431,6 +431,8 @@ class ExecuteTests(OrganizerTestCase):
         self.assertEqual((self.destination / "photo (1).jpg").read_bytes(), b"second")
         record = json.loads(result.report_path.read_text(encoding="utf-8"))["files"][0]
         self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["written"], 1)
+        self.assertFalse(record["deleted"])
         self.assertEqual(record["target"], str(target))
         self.assertIn("目标文件已写入", record["message"])
         self.assertIn("删除源文件失败", record["message"])

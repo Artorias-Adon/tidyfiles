@@ -15,7 +15,7 @@ import stat
 import tempfile
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from itertools import islice
@@ -27,8 +27,7 @@ from .archives import (
 )
 from .categories import CATEGORIES, CATEGORY_BY_KEY, Category, category_for
 from .paths import reports_dir, resolve_path
-
-_MULTI_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst")
+from .rules import Rules, duplicates, split_name
 
 
 class OrganizerError(Exception):
@@ -78,6 +77,12 @@ class FileEntry:
     relative: Path
     size: int
     category: Category
+    mtime_ns: int | None = None
+
+    def check_stat(self, info: os.stat_result) -> None:
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != self.size
+                or self.mtime_ns is not None and info.st_mtime_ns != self.mtime_ns):
+            raise OSError("源文件已改变，请重新扫描")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +93,8 @@ class ScanResult:
     cancelled: bool = False
     archives: dict[Path, ArchiveAction] = field(default_factory=dict)
     archive_options: tuple[str, str] | None = None
+    roots: tuple[Path, ...] = ()
+    directories: tuple[Path, ...] = ()
     protected_sources: frozenset[Path] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -133,7 +140,7 @@ class PlannedFile:
 
     @property
     def target(self) -> Path:
-        return self.target_dir if self.archive else self.target_dir / self.entry.source.name
+        return self.target_dir if self.archive else self.outputs[0].target
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +151,14 @@ class Plan:
     selected_categories: frozenset[str]
     files: tuple[PlannedFile, ...]
     protected_sources: frozenset[Path]
+    roots: tuple[Path, ...] = ()
+    duplicates: dict[Path, Path] = field(default_factory=dict)
+    cleanup: tuple[Path, ...] = ()
+    overwrites: dict[Path, tuple[int, ...]] | None = None
+    source_stamps: dict[Path, tuple[int, ...]] | None = None
+    retain: frozenset[Path] = frozenset()
+    output_dirs: frozenset[Path] = frozenset()
+    cleanup_ids: dict[Path, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def total_size(self) -> int:
@@ -157,7 +172,7 @@ class Plan:
         return counts
 
     def preview(self, conflict: ConflictPolicy) -> Iterator[str]:
-        targets = _Targets(self.protected_sources)
+        targets = _Targets(self.protected_sources, directories=self.output_dirs)
         checked_dirs: set[Path] = set()
         for item in self.files:
             yield str(item.entry.relative) + (f" · {item.archive.backend}" if item.archive and item.archive.backend else "")
@@ -204,6 +219,8 @@ class FileOutcome:
     status: str
     message: str = ""
     members: tuple[MemberOutcome, ...] = ()
+    deleted: bool = False
+    written: int = 0
 
     @property
     def ok(self) -> bool:
@@ -228,6 +245,8 @@ class ExecutionResult:
     report_error: str | None = None
     started_at: str = ""
     finished_at: str = ""
+    removed_dirs: tuple[Path, ...] = ()
+    cleanup_issues: tuple[ScanIssue, ...] = ()
 
     @property
     def copied(self) -> int:
@@ -261,6 +280,31 @@ class ExecutionResult:
 class Organizer:
     """Stateless facade around the file operations."""
 
+    def scan_many(self, roots: tuple[Path, ...], *, recursive=True, exclude=(), **kwargs) -> ScanResult:
+        """Scan each subtree once, retaining *all* requested roots for cleanup protection."""
+        unique = tuple(dict.fromkeys(resolve_path(root) for root in roots))
+        if not unique:
+            raise OrganizerError("请至少选择一个源文件夹")
+        for root in unique:
+            if not root.is_dir():
+                raise OrganizerError(f"源文件夹不存在或不可用：{root}")
+        scans = []
+        for root in unique:
+            if recursive and any(parent in unique for parent in root.parents):
+                continue
+            result = self.scan(root, recursive=recursive, exclude=exclude, **kwargs)
+            scans.append(result)
+            if result.cancelled:
+                break
+        if len(scans) == len(unique) == 1:
+            return scans[0]
+        return ScanResult(
+            unique[0], tuple(entry for scan in scans for entry in scan.files),
+            tuple(issue for scan in scans for issue in scan.issues), scans[-1].cancelled,
+            {k: v for scan in scans for k, v in scan.archives.items()}, scans[0].archive_options,
+            unique, tuple(path for scan in scans for path in scan.directories),
+        )
+
     def scan(
         self,
         source: str | os.PathLike[str],
@@ -286,6 +330,7 @@ class Organizer:
 
         excluded = {resolve_path(item) for item in exclude}
         files: list[FileEntry] = []
+        directories: list[Path] = []
         issues: list[ScanIssue] = []
         cancelled = False
 
@@ -304,6 +349,7 @@ class Organizer:
             children = []
             try:
                 with os.scandir(directory) as entries:
+                    directories.append(directory)
                     for entry in entries:
                         if cancel_event is not None and cancel_event.is_set():
                             cancelled = True
@@ -319,8 +365,9 @@ class Organizer:
                         elif stat.S_ISDIR(info.st_mode):
                             if recursive:
                                 children.append(entry.name)
-                        elif stat.S_ISREG(info.st_mode):
-                            files.append(FileEntry(path, relative / entry.name, info.st_size, category_for(path)))
+                        elif stat.S_ISREG(info.st_mode) and path not in excluded:
+                            files.append(FileEntry(path, relative / entry.name, info.st_size,
+                                                   category_for(path), info.st_mtime_ns))
             except OSError as error:
                 if not recursive:
                     raise OrganizerError(f"无法读取源文件夹：{error}") from error
@@ -328,7 +375,7 @@ class Organizer:
             for name in reversed(sorted(children, key=str.casefold)):
                 pending.append((directory / name, relative / name))
 
-        files.sort(key=lambda item: str(item.relative).casefold())
+        files.sort(key=lambda item: (str(item.relative).casefold(), str(item.relative)))
         archives = {}
         if extract and not cancelled:
             try:
@@ -339,7 +386,7 @@ class Organizer:
             except TransferCancelled:
                 cancelled = True
         return ScanResult(source_path, tuple(files), tuple(issues), cancelled, archives,
-                          (archive_tool, seven_zip) if extract else None)
+                          (archive_tool, seven_zip) if extract else None, (source_path,), tuple(directories))
 
     def build_plan(
         self,
@@ -351,15 +398,19 @@ class Organizer:
         extract: bool = False,
         archive_tool: str = "auto",
         seven_zip: str = "",
+        rules: Rules | None = None,
+        filter_flat: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> Plan:
         """Plan outputs, reusing any matching archive inventories from the scan."""
 
+        rules = rules or Rules()
         if not str(destination).strip():
             raise OrganizerError("请选择输出文件夹。")
         destination_path = resolve_path(destination)
         if archive_tool not in TOOL_LABELS:
             raise OrganizerError(f"未知的解压工具：{archive_tool}")
-        if destination_path == scan.source:
+        if destination_path in (scan.roots or (scan.source,)):
             raise OrganizerError("输出文件夹不能与源文件夹相同，请选择其他位置。")
 
         if selected_categories is None:
@@ -370,29 +421,58 @@ class Organizer:
             if unknown:
                 raise OrganizerError(f"未知的文件类型：{', '.join(sorted(unknown))}")
 
-        directories = {
-            category.key: destination_path / category.folder if categorized else destination_path
-            for category in CATEGORIES
-        }
-        planned: list[PlannedFile] = []
+        def matches(entry, member=None):
+            candidate = member or entry
+            if (categorized or extract or filter_flat) and candidate.category.key not in selected:
+                return False
+            return rules.filters.matches(member.path if member else entry.source,
+                                         candidate.size, entry.mtime_ns)
+
+        candidates = []
+        ordinary = []
         for entry in scan.files:
+            check_cancel(cancel_event)
+            if extract and entry.category.key == "archives":
+                candidates.append(entry)
+            elif matches(entry):
+                candidates.append(entry)
+                ordinary.append(entry)
+        skipped = duplicates(ordinary, rules.deduplicate, cancel_event)
+        index = 0
+
+        def output_for(path, category, size, member=None):
+            nonlocal index
+            target = rules.target(destination_path, category.folder if categorized else "", path.name, index)
+            index += 1
+            return PlannedOutput(member, target, category, size)
+
+        planned: list[PlannedFile] = []
+        for entry in candidates:
+            check_cancel(cancel_event)
             if extract and entry.category.key == "archives":
                 if scan.archive_options == (archive_tool, seven_zip) and entry.source in scan.archives:
                     archive = scan.archives[entry.source]
                 else:
-                    archive = inspect_archive(entry.source, archive_tool, seven_zip)
+                    archive = inspect_archive(entry.source, archive_tool, seven_zip, cancel_event)
                 outputs = []
                 for member in archive.members:
-                    category = member.category
-                    if category.key in selected:
-                        directory = directories[category.key]
-                        outputs.append(PlannedOutput(member.path, directory / member.path.name, category, member.size))
+                    check_cancel(cancel_event)
+                    if matches(entry, member):
+                        outputs.append(output_for(member.path, member.category, member.size, member.path))
                 planned.append(PlannedFile(entry, destination_path, tuple(outputs), archive))
-            elif not (categorized or extract) or entry.category.key in selected:
-                directory = directories[entry.category.key]
-                output = PlannedOutput(None, directory / entry.source.name, entry.category, entry.size)
-                planned.append(PlannedFile(entry, directory, (output,)))
+            elif entry.source not in skipped:
+                output = output_for(entry.source, entry.category, entry.size)
+                planned.append(PlannedFile(entry, output.target.parent, (output,)))
 
+        output_dirs = set()
+        if rules.folders:
+            # A custom folder can itself be another file's name in flat mode.
+            for item in planned:
+                for output in item.outputs:
+                    for parent in output.target.parents:
+                        if parent == destination_path or parent in output_dirs:
+                            break
+                        output_dirs.add(parent)
         return Plan(
             source=scan.source,
             destination=destination_path,
@@ -400,6 +480,9 @@ class Organizer:
             selected_categories=frozenset(selected),
             files=tuple(planned),
             protected_sources=scan.protected_sources,
+            roots=scan.roots or (scan.source,),
+            duplicates=skipped,
+            output_dirs=frozenset(output_dirs),
         )
 
     def execute(
@@ -437,11 +520,12 @@ class Organizer:
         started_at = datetime.now().astimezone().isoformat(timespec="seconds")
         outcomes: list[FileOutcome] = []
         # The output may overlap files from an earlier scan, in either direction.
-        targets = _Targets(plan.protected_sources)
-        cancelled = False
+        targets = _Targets(plan.protected_sources, plan.overwrites, plan.output_dirs)
+        cancelled = bool(cancel_event and cancel_event.is_set())
 
         try:
-            plan.destination.mkdir(parents=True, exist_ok=True)
+            if plan.files and not (cancel_event and cancel_event.is_set()):
+                plan.destination.mkdir(parents=True, exist_ok=True)
         except OSError as error:
             raise OrganizerError(f"无法创建输出文件夹：{error}") from error
 
@@ -455,20 +539,28 @@ class Organizer:
             category = item.entry.category
             target = item.target
             members: list[MemberOutcome] = []
+            deleted = False
+            written = 0
             try:
                 before = source.lstat()
-                if not stat.S_ISREG(before.st_mode) or source.resolve() != source:
+                item.entry.check_stat(before)
+                if plan.source_stamps is not None and plan.source_stamps.get(source) != stamp(before):
+                    raise OSError("源文件与预览不一致，请重新扫描")
+                if source.resolve() != source:
                     raise OSError("源文件已改变或包含链接")
                 if item.archive:
                     status, message, complete = _transfer_archive(item, conflict, targets, cancel_event, members)
                 else:
                     target, resolution = _transfer_output(item, item.outputs[0], source, conflict, targets, cancel_event)
                     complete = resolution not in {"skip", "in_place"}
+                    written = int(complete)
                     status = "copied" if complete else "skipped"
                     message = {"skip": "按设置略过同名文件", "in_place": "文件已在目标位置",
                                "renamed": "目标已存在，已自动重命名", "overwrite": "已覆盖同名文件"}.get(resolution, "")
 
-                if operation is Operation.MOVE and complete:
+                if operation is Operation.MOVE and complete and source in plan.retain:
+                    message += " 预览时未计划删除，已保留原包。" if item.archive else " 预览时未计划删除，已保留原件。"
+                elif operation is Operation.MOVE and complete:
                     check_cancel(cancel_event)
                     after = source.lstat()
                     if (not os.path.samestat(before, after) or before.st_size != after.st_size
@@ -477,6 +569,7 @@ class Organizer:
                     check_cancel(cancel_event)
                     try:
                         source.unlink()
+                        deleted = True
                     except OSError as error:
                         raise OSError(f"目标文件已写入，但删除源文件失败：{_friendly_error(error)}") from error
                     if item.archive:
@@ -494,12 +587,32 @@ class Organizer:
                     message += "。已保留原包。"
             size = sum(output.size for output, result in zip(item.outputs, members)
                        if result.status == "extracted") if item.archive else item.entry.size
-            outcome = FileOutcome(source, target, category, size, status, message, tuple(members))
+            if item.archive:
+                written = sum(member.status == "extracted" for member in members)
+            outcome = FileOutcome(source, target, category, size, status, message, tuple(members), deleted, written)
             outcomes.append(outcome)
             self._notify(progress, index + 1, total, outcome)
             if cancelled:
                 break
 
+        removed, issues = [], []
+        if not cancelled and not any(item.status == "failed" for item in outcomes):
+            for directory in plan.cleanup:
+                if cancel_event and cancel_event.is_set():
+                    cancelled = True
+                    break
+                try:
+                    info = directory.lstat()
+                    if (directory in plan.roots or not any(root in directory.parents for root in plan.roots)
+                            or directory == plan.destination or plan.destination in directory.parents
+                            or directory in plan.destination.parents or directory.resolve() != directory
+                            or not stat.S_ISDIR(info.st_mode)
+                            or (info.st_dev, info.st_ino) != plan.cleanup_ids.get(directory)):
+                        raise OSError("目录受保护或已改变")
+                    directory.rmdir()  # Never traverse or remove contents, even on a stale preview.
+                    removed.append(directory)
+                except (OSError, RuntimeError) as exc:
+                    issues.append(ScanIssue(directory, _friendly_error(exc)))
         finished_at = datetime.now().astimezone().isoformat(timespec="seconds")
         result = ExecutionResult(
             operation=operation,
@@ -509,6 +622,8 @@ class Organizer:
             cancelled=cancelled,
             started_at=started_at,
             finished_at=finished_at,
+            removed_dirs=tuple(removed),
+            cleanup_issues=tuple(issues),
         )
 
         if save_report:
@@ -517,17 +632,7 @@ class Organizer:
                 result,
                 reports_directory=reports_directory,
             )
-            result = ExecutionResult(
-                operation=result.operation,
-                conflict=result.conflict,
-                destination=result.destination,
-                outcomes=result.outcomes,
-                cancelled=result.cancelled,
-                report_path=report_path,
-                report_error=report_error,
-                started_at=result.started_at,
-                finished_at=result.finished_at,
-            )
+            result = replace(result, report_path=report_path, report_error=report_error)
         return result
 
     @staticmethod
@@ -561,6 +666,11 @@ class Organizer:
             "started_at": result.started_at,
             "finished_at": result.finished_at,
             "source": str(plan.source),
+            "sources": [str(path) for path in plan.roots],
+            "duplicates": [{"source": str(k), "kept": str(v)} for k, v in plan.duplicates.items()],
+            "removed_dirs": [str(path) for path in result.removed_dirs],
+            "cleanup_issues": [{"path": str(issue.path), "message": issue.message}
+                               for issue in result.cleanup_issues],
             "destination": str(plan.destination),
             "operation": result.operation.value,
             "delete_source": result.operation is Operation.MOVE,
@@ -571,6 +681,7 @@ class Organizer:
             "summary": {
                 "planned": len(plan.files),
                 "completed": result.completed,
+                "written": sum(item.written for item in result.outcomes),
                 "extracted": result.extracted,
                 "skipped": result.skipped,
                 "failed": result.failed,
@@ -583,6 +694,8 @@ class Organizer:
                     "category": item.category.key,
                     "size": item.size,
                     "status": item.status,
+                    "deleted": item.deleted,
+                    "written": item.written,
                     "message": item.message,
                     "members": [{"member": str(member.member), "target": str(member.target),
                                  "status": member.status, "message": member.message} for member in item.members],
@@ -603,6 +716,33 @@ class Organizer:
             return None, str(error)
 
 
+def stamp(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def empty_candidates(scan: ScanResult, destination: Path, deleting: set[Path], cancel) -> tuple[Path, ...]:
+    """Bottom-up preview. A single unselected child, link or new file protects its parents."""
+    gone = set(deleting)
+    candidates = []
+    roots = set(scan.roots)
+    for directory in reversed(scan.directories):
+        check_cancel(cancel)
+        if (directory in roots or directory == destination or directory in destination.parents
+                or destination in directory.parents):
+            continue
+        try:
+            if directory.resolve() != directory:
+                continue
+            with os.scandir(directory) as children:
+                if any(Path(child.path) not in gone for child in children):
+                    continue
+        except (OSError, RuntimeError):
+            continue
+        gone.add(directory)
+        candidates.append(directory)
+    return tuple(candidates)
+
+
 def _check_directory(directory: Path) -> bool:
     """Validate the output parent, returning False if it needs creation."""
     try:
@@ -614,6 +754,8 @@ def _check_directory(directory: Path) -> bool:
     try:
         info = directory.stat()
     except FileNotFoundError:
+        if directory.parent != directory and not directory.parent.is_dir():
+            _check_directory(directory.parent)
         return False
     if not stat.S_ISDIR(info.st_mode):
         raise NotADirectoryError(f"输出路径已被文件占用：{directory}")
@@ -632,6 +774,7 @@ def _transfer_output(
     target, resolution = targets.choose(item, output, conflict, event)
     if resolution not in {"skip", "in_place"}:
         _atomic_copy(source, target, event, overwrite=resolution == "overwrite",
+                     expected=targets.overwrites.get(target) if targets.overwrites else None,
                      staged_size=output.size if output.member is not None else None)
         targets.reserve(target)
     return target, resolution
@@ -675,8 +818,9 @@ def _transfer_archive(
 class _Targets:
     """Reservations last for one preview or execution, never across retries."""
 
-    def __init__(self, sources: Iterable[Path]):
-        self.reserved: set[str] = set()
+    def __init__(self, sources: Iterable[Path], overwrites=None, directories=()):
+        self.overwrites = overwrites
+        self.reserved: set[str] = {os.path.normcase(path) for path in directories}
         self.next_number: dict[tuple[str, int], int] = {}
         parents: dict[Path, str] = {}
         for source in sources:
@@ -702,13 +846,15 @@ class _Targets:
             if not os.path.lexists(target):
                 return target, "normal"
             if conflict is ConflictPolicy.OVERWRITE and not target.is_dir():
+                if self.overwrites is not None and self.overwrites.get(target) != stamp(target.lstat()):
+                    raise OSError("覆盖目标与预览不一致，请重新扫描")
                 return target, "overwrite"
         if conflict is ConflictPolicy.SKIP:
             return target, "skip"
 
         # Jump only over runs of permanent reservations. Disk-only conflicts
         # can disappear, and a failed publication must leave its number free.
-        stem, suffix = _split_name(target.name)
+        stem, suffix = split_name(target.name)
         start = 1
         number = self.next_number.get((key, start), start)
         disk_hits = 0
@@ -743,15 +889,6 @@ class _Targets:
         raise OSError(f"无法为文件生成可用的新名称：{target.name}")
 
 
-def _split_name(name: str) -> tuple[str, str]:
-    lowered = name.casefold()
-    for suffix in _MULTI_SUFFIXES:
-        if lowered.endswith(suffix) and len(name) > len(suffix):
-            return name[: -len(suffix)], name[-len(suffix) :]
-    path = Path(name)
-    return path.stem, path.suffix
-
-
 def _publish(partial: Path, target: Path, overwrite: bool) -> None:
     if overwrite:
         os.replace(partial, target)
@@ -771,17 +908,22 @@ def _publish(partial: Path, target: Path, overwrite: bool) -> None:
 
 def _atomic_copy(
     source: Path, target: Path, cancel_event: threading.Event | None, *,
-    overwrite: bool, staged_size: int | None = None,
+    overwrite: bool, staged_size: int | None = None, expected: tuple[int, ...] | None = None,
 ) -> None:
     """Publish a verified staged member, or copy ordinary sources beside the target first."""
+
+    def publish(path):
+        check_cancel(cancel_event)
+        if overwrite and expected is not None and stamp(target.lstat()) != expected:
+            raise OSError("覆盖目标在传输时已改变，已保留原件")
+        _publish(path, target, overwrite)
 
     if staged_size is not None:
         info = source.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size != staged_size or source.resolve() != source:
             raise OSError("解压临时文件已改变或包含链接")
-        check_cancel(cancel_event)
         try:
-            _publish(source, target, overwrite)
+            publish(source)
             return
         except OSError as error:
             # A category folder can be a separate mounted filesystem.
@@ -793,8 +935,7 @@ def _atomic_copy(
     partial = Path(temporary)
     try:
         shutil.copy2(source, partial)
-        check_cancel(cancel_event)
-        _publish(partial, target, overwrite)
+        publish(partial)
     except BaseException:
         try:
             partial.unlink()
