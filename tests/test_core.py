@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -110,6 +111,20 @@ class ScanTests(OrganizerTestCase):
         self.assertTrue(result.cancelled)
         self.assertEqual(result.files, ())
 
+    def test_scan_does_not_follow_directory_links(self) -> None:
+        self.write("safe.txt")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").touch()
+        link = self.source / "link"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(link))
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        scan = self.organizer.scan(self.source)
+        self.assertEqual([item.relative for item in scan.files], [Path("safe.txt")])
+
 
 class PlanTests(OrganizerTestCase):
     def setUp(self) -> None:
@@ -173,6 +188,84 @@ class ExecuteTests(OrganizerTestCase):
             categorized=categorized,
             selected_categories=selected,
         )
+
+    def test_duplicate_preview_probes_only_unreserved_names(self) -> None:
+        for i in range(80):
+            self.write(f"{i:02}/demo.tar.gz")
+        self.write("00/demo (1).tar.gz")
+        plan = self.make_plan(categorized=False)
+        with patch("tidyfiles.organizer.os.path.lexists", wraps=os.path.lexists) as probe:
+            lines = list(plan.preview(ConflictPolicy.RENAME))
+        self.assertLessEqual(probe.call_count, 2 * len(plan.files))
+        self.assertIn("demo (80).tar.gz", lines[-1])
+        self.assertFalse(self.destination.exists())
+        result = self.organizer.execute(plan, save_report=False)
+        self.assertEqual(result.copied, 81)
+        for item, line in zip(result.outcomes, lines[1::2]):
+            self.assertIn(str(item.target), line)
+
+    def test_dense_numbering_rechecks_disk_between_outputs_and_runs(self) -> None:
+        for name in ("a", "b", "c"):
+            self.write(f"{name}/file.txt", name.encode())
+        plan = self.make_plan(categorized=False)
+        self.destination.mkdir()
+        (self.destination / "file.txt").touch()
+        for i in range(1, 35):
+            (self.destination / f"file ({i}).txt").touch()
+        self.assertIn("file (35).txt", list(plan.preview(ConflictPolicy.RENAME))[1])
+        late = self.destination / "file (35).txt"
+        late.write_bytes(b"new")
+
+        def change(event):
+            if event.done == 1:
+                (self.destination / "file (24).txt").unlink()
+
+        result = self.organizer.execute(plan, progress=change, save_report=False)
+        self.assertEqual(result.copied, 3)
+        self.assertEqual([item.target.name for item in result.outcomes],
+                         ["file (36).txt", "file (24).txt", "file (37).txt"])
+        self.assertEqual(late.read_bytes(), b"new")
+        self.assertIn("file (38).txt", list(plan.preview(ConflictPolicy.RENAME))[1])
+
+    def test_cancel_while_checking_numbered_candidates_keeps_source(self) -> None:
+        source = self.write("demo.txt")
+        plan = self.make_plan(categorized=False)
+        event = threading.Event()
+        self.destination.mkdir()
+        (self.destination / "demo.txt").write_bytes(b"old")
+        exists = os.path.lexists
+
+        def cancel_on_conflict(path):
+            if path == self.destination / "demo.txt":
+                event.set()
+            return exists(path)
+
+        with patch("tidyfiles.organizer.os.path.lexists", side_effect=cancel_on_conflict):
+            result = self.organizer.execute(plan, delete_source=True, cancel_event=event, save_report=False)
+        self.assertTrue(result.cancelled)
+        self.assertTrue(source.exists())
+        self.assertEqual((self.destination / "demo.txt").read_bytes(), b"old")
+        self.assertFalse((self.destination / "demo (1).txt").exists())
+
+    def test_failed_numbered_copy_leaves_number_available(self) -> None:
+        from tidyfiles.organizer import _atomic_copy
+
+        first = self.write("a/demo.txt", b"a")
+        self.write("b/demo.txt", b"b")
+        self.destination.mkdir()
+        (self.destination / "demo.txt").write_bytes(b"old")
+        plan = self.make_plan(categorized=False)
+
+        def fail_first(source, *args, **kwargs):
+            if source == first:
+                raise OSError("write failed")
+            _atomic_copy(source, *args, **kwargs)
+
+        with patch("tidyfiles.organizer._atomic_copy", side_effect=fail_first):
+            result = self.organizer.execute(plan, delete_source=True, save_report=False)
+        self.assertEqual((result.failed, result.moved), (1, 1))
+        self.assertEqual(first.read_bytes(), b"a")
+        self.assertEqual((self.destination / "demo (1).txt").read_bytes(), b"b")
 
     def test_copy_keeps_source_and_categorizes(self) -> None:
         self.write("photo.jpg", b"image")

@@ -7,6 +7,7 @@ top of the same tested functions.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from itertools import islice
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
@@ -86,8 +88,17 @@ class ScanResult:
     cancelled: bool = False
     archives: dict[Path, ArchiveAction] = field(default_factory=dict)
     archive_options: tuple[str, str] | None = None
+    protected_sources: frozenset[Path] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # All plans from this inventory protect the same paths, even when
+        # filters change. Resolve their parents afresh at preview/execution.
+        object.__setattr__(self, "protected_sources", frozenset(entry.source for entry in self.files))
 
     def contents(self) -> Iterator[Member | FileEntry]:
+        if not self.archives:
+            yield from self.files
+            return
         for entry in self.files:
             if entry.source in self.archives:
                 yield from self.archives[entry.source].members
@@ -146,7 +157,8 @@ class Plan:
         return counts
 
     def preview(self, conflict: ConflictPolicy) -> Iterator[str]:
-        reserved = {_path_key(path) for path in self.protected_sources}
+        targets = _Targets(self.protected_sources)
+        checked_dirs: set[Path] = set()
         for item in self.files:
             yield str(item.entry.relative) + (f" · {item.archive.backend}" if item.archive and item.archive.backend else "")
             if item.archive and item.archive.error:
@@ -154,7 +166,11 @@ class Plan:
                 continue
             for output in item.outputs:
                 try:
-                    target, resolution = _resolve_output(item, output, conflict, reserved)
+                    directory = output.target.parent
+                    if directory not in checked_dirs:
+                        _check_directory(directory)
+                        checked_dirs.add(directory)
+                    target, resolution = targets.choose(item, output, conflict)
                 except OSError as error:
                     yield f"  无法规划 {output.target}：{_friendly_error(error)}"
                     continue
@@ -162,7 +178,7 @@ class Plan:
                 note = "（略过）" if skipped else "（覆盖）" if resolution == "overwrite" else ""
                 yield f"  {output.member or item.entry.source.name} → {target}{note}"
                 if not skipped:
-                    reserved.add(_path_key(target))
+                    targets.reserve(target)
             if item.archive:
                 omitted = len(item.archive.members) - len(item.outputs)
                 if not item.outputs:
@@ -273,47 +289,44 @@ class Organizer:
         issues: list[ScanIssue] = []
         cancelled = False
 
-        def on_walk_error(error: OSError) -> None:
-            problem_path = Path(error.filename) if error.filename else source_path
-            issues.append(ScanIssue(problem_path, error.strerror or str(error)))
-
-        if recursive:
-            iterator = os.walk(source_path, topdown=True, onerror=on_walk_error, followlinks=False)
-            for root, dirnames, filenames in iterator:
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    break
-                root_path = Path(root)
-                kept: list[str] = []
-                for dirname in sorted(dirnames, key=str.casefold):
-                    candidate = root_path / dirname
-                    if resolve_path(candidate) in excluded:
-                        continue
-                    kept.append(dirname)
-                dirnames[:] = kept
-                for filename in sorted(filenames, key=str.casefold):
-                    if cancel_event is not None and cancel_event.is_set():
-                        cancelled = True
-                        break
-                    entry = _make_entry(root_path / filename, source_path, issues)
-                    if entry is not None:
-                        files.append(entry)
-                if cancelled:
-                    break
-        else:
-            try:
-                children = sorted(source_path.iterdir(), key=lambda item: item.name.casefold())
-            except OSError as error:
-                raise OrganizerError(f"无法读取源文件夹：{error}") from error
-            for child in children:
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    break
-                if child.is_dir():
+        # Keep DirEntry metadata (especially the size returned by Windows'
+        # directory enumeration) and close each directory before descending.
+        pending = [(source_path, Path())]
+        while pending and not cancelled:
+            directory, relative = pending.pop()
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if directory != source_path:
+                resolved = resolve_path(directory)
+                if resolved in excluded or resolved != directory:
                     continue
-                entry = _make_entry(child, source_path, issues)
-                if entry is not None:
-                    files.append(entry)
+            children = []
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            break
+                        path = Path(entry.path)
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError as error:
+                            issues.append(ScanIssue(path, _friendly_error(error)))
+                            continue
+                        if stat.S_ISLNK(info.st_mode):
+                            issues.append(ScanIssue(path, "已跳过符号链接"))
+                        elif stat.S_ISDIR(info.st_mode):
+                            if recursive:
+                                children.append(entry.name)
+                        elif stat.S_ISREG(info.st_mode):
+                            files.append(FileEntry(path, relative / entry.name, info.st_size, category_for(path)))
+            except OSError as error:
+                if not recursive:
+                    raise OrganizerError(f"无法读取源文件夹：{error}") from error
+                issues.append(ScanIssue(directory, error.strerror or str(error)))
+            for name in reversed(sorted(children, key=str.casefold)):
+                pending.append((directory / name, relative / name))
 
         files.sort(key=lambda item: str(item.relative).casefold())
         archives = {}
@@ -357,10 +370,14 @@ class Organizer:
             if unknown:
                 raise OrganizerError(f"未知的文件类型：{', '.join(sorted(unknown))}")
 
+        directories = {
+            category.key: destination_path / category.folder if categorized else destination_path
+            for category in CATEGORIES
+        }
         planned: list[PlannedFile] = []
         for entry in scan.files:
             if extract and entry.category.key == "archives":
-                if scan.archive_options == (archive_tool, seven_zip):
+                if scan.archive_options == (archive_tool, seven_zip) and entry.source in scan.archives:
                     archive = scan.archives[entry.source]
                 else:
                     archive = inspect_archive(entry.source, archive_tool, seven_zip)
@@ -368,11 +385,11 @@ class Organizer:
                 for member in archive.members:
                     category = member.category
                     if category.key in selected:
-                        directory = destination_path / category.folder if categorized else destination_path
+                        directory = directories[category.key]
                         outputs.append(PlannedOutput(member.path, directory / member.path.name, category, member.size))
                 planned.append(PlannedFile(entry, destination_path, tuple(outputs), archive))
             elif not (categorized or extract) or entry.category.key in selected:
-                directory = destination_path / entry.category.folder if categorized else destination_path
+                directory = directories[entry.category.key]
                 output = PlannedOutput(None, directory / entry.source.name, entry.category, entry.size)
                 planned.append(PlannedFile(entry, directory, (output,)))
 
@@ -382,7 +399,7 @@ class Organizer:
             categorized=categorized,
             selected_categories=frozenset(selected),
             files=tuple(planned),
-            protected_sources=frozenset(entry.source for entry in scan.files),
+            protected_sources=scan.protected_sources,
         )
 
     def execute(
@@ -412,15 +429,15 @@ class Organizer:
 
         if plan.destination == plan.source:
             raise OrganizerError("输出文件夹不能与源文件夹相同。")
-        if plan.destination.resolve() != plan.destination:
-            raise OrganizerError("输出路径已更改，请重新预览。")
-        if plan.destination.exists() and not plan.destination.is_dir():
-            raise OrganizerError(f"输出路径已被文件占用：{plan.destination}")
+        try:
+            _check_directory(plan.destination)
+        except OSError as error:
+            raise OrganizerError(_friendly_error(error)) from error
 
         started_at = datetime.now().astimezone().isoformat(timespec="seconds")
         outcomes: list[FileOutcome] = []
         # The output may overlap files from an earlier scan, in either direction.
-        reserved = {_path_key(path) for path in plan.protected_sources}
+        targets = _Targets(plan.protected_sources)
         cancelled = False
 
         try:
@@ -443,9 +460,9 @@ class Organizer:
                 if not stat.S_ISREG(before.st_mode) or source.resolve() != source:
                     raise OSError("源文件已改变或包含链接")
                 if item.archive:
-                    status, message, complete = _transfer_archive(item, conflict, reserved, cancel_event, members)
+                    status, message, complete = _transfer_archive(item, conflict, targets, cancel_event, members)
                 else:
-                    target, resolution = _transfer_output(item, item.outputs[0], source, conflict, reserved, cancel_event)
+                    target, resolution = _transfer_output(item, item.outputs[0], source, conflict, targets, cancel_event)
                     complete = resolution not in {"skip", "in_place"}
                     status = "copied" if complete else "skipped"
                     message = {"skip": "按设置略过同名文件", "in_place": "文件已在目标位置",
@@ -586,49 +603,42 @@ class Organizer:
             return None, str(error)
 
 
-def _make_entry(path: Path, source: Path, issues: list[ScanIssue]) -> FileEntry | None:
+def _check_directory(directory: Path) -> bool:
+    """Validate the output parent, returning False if it needs creation."""
     try:
-        if path.is_symlink():
-            issues.append(ScanIssue(path, "已跳过符号链接"))
-            return None
-        file_stat = path.stat()
-        if not stat.S_ISREG(file_stat.st_mode):
-            return None
-        relative = path.relative_to(source)
-        return FileEntry(path, relative, file_stat.st_size, category_for(path))
-    except OSError as error:
-        issues.append(ScanIssue(path, _friendly_error(error)))
-        return None
-
-
-def _resolve_output(
-    item: PlannedFile, output: PlannedOutput, conflict: ConflictPolicy, reserved: set[str]
-) -> tuple[Path, str]:
-    target = output.target
-    if (output.member is None and conflict is ConflictPolicy.OVERWRITE and target.exists()
-            and item.entry.source.exists() and item.entry.source.samefile(target)):
-        return target, "in_place"
-    return _choose_target(target, conflict=conflict, reserved=reserved)
+        resolved = directory.resolve()
+    except RuntimeError as error:
+        raise OSError(f"输出目录包含循环链接：{directory}") from error
+    if resolved != directory:
+        raise OSError(f"输出目录包含链接或已更改：{directory}")
+    try:
+        info = directory.stat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(f"输出路径已被文件占用：{directory}")
+    return True
 
 
 def _transfer_output(
     item: PlannedFile, output: PlannedOutput, source: Path, conflict: ConflictPolicy,
-    reserved: set[str], event: threading.Event | None,
+    targets: _Targets, event: threading.Event | None,
 ) -> tuple[Path, str]:
     check_cancel(event)
     directory = output.target.parent
-    if directory.resolve() != directory:
-        raise OSError(f"输出目录包含链接或已更改：{directory}")
-    directory.mkdir(parents=True, exist_ok=True)
-    target, resolution = _resolve_output(item, output, conflict, reserved)
+    if not _check_directory(directory):
+        directory.mkdir(parents=True, exist_ok=True)
+        _check_directory(directory)
+    target, resolution = targets.choose(item, output, conflict, event)
     if resolution not in {"skip", "in_place"}:
-        _atomic_copy(source, target, event, overwrite=resolution == "overwrite")
-        reserved.add(_path_key(target))
+        _atomic_copy(source, target, event, overwrite=resolution == "overwrite",
+                     staged_size=output.size if output.member is not None else None)
+        targets.reserve(target)
     return target, resolution
 
 
 def _transfer_archive(
-    item: PlannedFile, conflict: ConflictPolicy, reserved: set[str],
+    item: PlannedFile, conflict: ConflictPolicy, targets: _Targets,
     event: threading.Event | None, members: list[MemberOutcome],
 ) -> tuple[str, str, bool]:
     archive = item.archive
@@ -645,7 +655,7 @@ def _transfer_archive(
         extract_archive(item.entry.source, stage, archive, selected, event)
         for output in item.outputs:
             try:
-                target, resolution = _transfer_output(item, output, stage / output.member, conflict, reserved, event)
+                target, resolution = _transfer_output(item, output, stage / output.member, conflict, targets, event)
             except OSError as error:
                 members.append(MemberOutcome(output.member, output.target, "failed", _friendly_error(error)))
                 raise OSError(f"{output.member} 写入失败：{_friendly_error(error)}") from error
@@ -662,29 +672,75 @@ def _transfer_archive(
     return "extracted" if written else "skipped", message, complete
 
 
-def _choose_target(
-    target: Path,
-    *,
-    conflict: ConflictPolicy,
-    reserved: set[str],
-) -> tuple[Path, str]:
-    """Return ``(target, resolution)`` where resolution is normal/skip/overwrite."""
+class _Targets:
+    """Reservations last for one preview or execution, never across retries."""
 
-    key = _path_key(target)
-    exists = os.path.lexists(target)
-    if not exists and key not in reserved:
-        return target, "normal"
-    if conflict is ConflictPolicy.SKIP:
-        return target, "skip"
-    if conflict is ConflictPolicy.OVERWRITE and key not in reserved and not target.is_dir():
-        return target, "overwrite"
+    def __init__(self, sources: Iterable[Path]):
+        self.reserved: set[str] = set()
+        self.next_number: dict[tuple[str, int], int] = {}
+        parents: dict[Path, str] = {}
+        for source in sources:
+            parent = source.parent
+            if parent not in parents:
+                parents[parent] = os.path.realpath(parent)
+            self.reserved.add(os.path.normcase(os.path.join(parents[parent], source.name)))
 
-    stem, suffix = _split_name(target.name)
-    for number in range(1, 100_000):
-        candidate = target.with_name(f"{stem} ({number}){suffix}")
-        if not os.path.lexists(candidate) and _path_key(candidate) not in reserved:
-            return candidate, "renamed"
-    raise OSError(f"无法为文件生成可用的新名称：{target.name}")
+    def reserve(self, path: Path) -> None:
+        # Output parents have already been checked against their real paths.
+        self.reserved.add(os.path.normcase(path))
+
+    def choose(
+        self, item: PlannedFile, output: PlannedOutput, conflict: ConflictPolicy,
+        event: threading.Event | None = None,
+    ) -> tuple[Path, str]:
+        target = output.target
+        key = os.path.normcase(target)
+        if (output.member is None and conflict is ConflictPolicy.OVERWRITE and target.exists()
+                and item.entry.source.exists() and item.entry.source.samefile(target)):
+            return target, "in_place"
+        if key not in self.reserved:
+            if not os.path.lexists(target):
+                return target, "normal"
+            if conflict is ConflictPolicy.OVERWRITE and not target.is_dir():
+                return target, "overwrite"
+        if conflict is ConflictPolicy.SKIP:
+            return target, "skip"
+
+        # Jump only over runs of permanent reservations. Disk-only conflicts
+        # can disappear, and a failed publication must leave its number free.
+        stem, suffix = _split_name(target.name)
+        start = 1
+        number = self.next_number.get((key, start), start)
+        disk_hits = 0
+        names: set[str] = set()
+        while number < 100_000:
+            check_cancel(event)
+            name = f"{stem} ({number}){suffix}"
+            if name in names:
+                number += 1
+                start = number
+                continue
+            candidate = target.with_name(name)
+            if os.path.normcase(candidate) in self.reserved:
+                number += 1
+                continue
+            if number > start:
+                self.next_number[key, start] = number
+            if not os.path.lexists(candidate):
+                return candidate, "renamed"
+            disk_hits += 1
+            if disk_hits == 16:
+                # Dense existing series: batch positive hits for this lookup
+                # only. Bound work in unrelated huge directories and always
+                # probe the chosen candidate (including case/alias matches).
+                try:
+                    with os.scandir(target.parent) as entries:
+                        names = {entry.name for entry in islice(entries, 8192)}
+                except OSError:
+                    pass
+            start = number + 1
+            number = self.next_number.get((key, start), start)
+        raise OSError(f"无法为文件生成可用的新名称：{target.name}")
 
 
 def _split_name(name: str) -> tuple[str, str]:
@@ -696,14 +752,41 @@ def _split_name(name: str) -> tuple[str, str]:
     return path.stem, path.suffix
 
 
-def _path_key(path: Path) -> str:
-    return os.path.normcase(os.path.join(os.path.realpath(path.parent), path.name))
+def _publish(partial: Path, target: Path, overwrite: bool) -> None:
+    if overwrite:
+        os.replace(partial, target)
+    elif os.name == "nt":
+        # Windows rename fails if another run has just used this name.
+        os.rename(partial, target)
+    else:
+        # Reserve the new pathname even on filesystems without hardlinks.
+        with target.open("xb"):
+            pass
+        try:
+            os.replace(partial, target)
+        except OSError:
+            target.unlink()
+            raise
 
 
 def _atomic_copy(
-    source: Path, target: Path, cancel_event: threading.Event | None, *, overwrite: bool
+    source: Path, target: Path, cancel_event: threading.Event | None, *,
+    overwrite: bool, staged_size: int | None = None,
 ) -> None:
-    """Copy beside the target then atomically swap it into place."""
+    """Publish a verified staged member, or copy ordinary sources beside the target first."""
+
+    if staged_size is not None:
+        info = source.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != staged_size or source.resolve() != source:
+            raise OSError("解压临时文件已改变或包含链接")
+        check_cancel(cancel_event)
+        try:
+            _publish(source, target, overwrite)
+            return
+        except OSError as error:
+            # A category folder can be a separate mounted filesystem.
+            if error.errno != errno.EXDEV:
+                raise
 
     fd, temporary = tempfile.mkstemp(prefix=".tidyfiles-", suffix=".part", dir=target.parent)
     os.close(fd)
@@ -711,26 +794,13 @@ def _atomic_copy(
     try:
         shutil.copy2(source, partial)
         check_cancel(cancel_event)
-        if overwrite:
-            os.replace(partial, target)
-        elif os.name == "nt":
-            # Windows rename fails if another run has just used this name.
-            os.rename(partial, target)
-        else:
-            # Reserve the new pathname even on filesystems without hardlinks.
-            with target.open("xb"):
-                pass
-            try:
-                os.replace(partial, target)
-            except OSError:
-                target.unlink()
-                raise
-    finally:
+        _publish(partial, target, overwrite)
+    except BaseException:
         try:
-            if partial.exists():
-                partial.unlink()
+            partial.unlink()
         except OSError:
             pass
+        raise
 
 
 def _friendly_error(error: BaseException) -> str:

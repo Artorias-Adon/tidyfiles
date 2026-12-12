@@ -135,7 +135,9 @@ def _member_path(root: Path, name: str, directory: bool) -> Path:
 
 
 def _write_file(stream, target: Path, size: int, event: threading.Event | None) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
+    parent = target.parent
+    if not parent.is_dir():
+        parent.mkdir(parents=True, exist_ok=True)
     with target.open("xb") as output:
         written = 0
         while True:
@@ -161,6 +163,9 @@ class _Inventory:
         if path in self.files or (not directory and path in self.directories):
             raise ArchiveError(f"包内路径重复或冲突：{name}")
         for parent in path.parents:
+            if parent in self.parents:
+                # This directory and all its ancestors are already recorded.
+                break
             if parent in self.files:
                 raise ArchiveError(f"包内文件与目录冲突：{name}")
             self.directories.add(parent)
@@ -331,7 +336,7 @@ def extract_archive(source: Path, stage: Path, action: ArchiveAction, selected: 
             members, empty_dirs = _stage_external(source, stage, action.verifier, selected, event)
         else:
             members, empty_dirs = _read_builtin(source, action.backend, stage, selected, event)
-        if set(members) != set(action.members) or empty_dirs != action.empty_dirs:
+        if empty_dirs != action.empty_dirs or (members != action.members and set(members) != set(action.members)):
             raise ArchiveError("包内清单已改变，请重新扫描")
     except TransferCancelled:
         raise

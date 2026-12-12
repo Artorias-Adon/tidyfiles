@@ -183,22 +183,24 @@ _FILENAME_INDEX: dict[str, Category] = {
 }
 
 
+def _extension(name: str) -> str:
+    return name.rpartition(".")[2] if "." in name else ""
+
+
 def extension_of(path: str | Path) -> str:
     """Return a lowercase extension without the leading dot."""
 
-    name = Path(path).name
-    if "." not in name or name.endswith("."):
-        return ""
-    return name.rsplit(".", 1)[1].casefold()
+    name = path.name if isinstance(path, Path) else Path(path).name
+    return _extension(name).casefold()
 
 
 def category_for(path: str | Path) -> Category:
     """Return the category a file belongs to (never ``None``)."""
 
-    name = Path(path).name.casefold()
+    name = (path.name if isinstance(path, Path) else Path(path).name).casefold()
     if name in _FILENAME_INDEX:
         return _FILENAME_INDEX[name]
-    return _EXTENSION_INDEX.get(extension_of(path), OTHER_CATEGORY)
+    return _EXTENSION_INDEX.get(_extension(name), OTHER_CATEGORY)
 
 
 def resolve_category(value: str) -> Category:

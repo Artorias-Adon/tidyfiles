@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import contextlib
+import errno
 import io
 import json
 import os
@@ -303,6 +304,78 @@ class ArchiveTransferTests(unittest.TestCase):
         self.assertEqual(result.failed, 1)
         self.assertEqual(source.read_bytes(), b"replacement")
         self.assertTrue((self.out / "说明.txt").exists())
+
+    def test_retry_plan_after_cancelled_inventory_reads_missing_archives(self):
+        first = self.zip("a.zip", "a.jpg")
+        self.zip("b.zip", "b.jpg")
+        event = threading.Event()
+
+        def cancel_after_first(*args):
+            action = archives.inspect_archive(*args)
+            event.set()
+            return action
+
+        with patch("tidyfiles.organizer.inspect_archive", side_effect=cancel_after_first):
+            scan = self.engine.scan(self.src, extract=True, cancel_event=event)
+        self.assertTrue(scan.cancelled)
+        self.assertEqual(list(scan.archives), [first])
+        plan = self.engine.build_plan(scan, self.out, extract=True)
+        self.assertEqual(plan.counts()["images"], 2)
+        self.assertIs(plan.files[0].archive, scan.archives[first])
+        self.assertFalse(self.out.exists())
+
+    def test_staged_members_publish_without_another_copy(self):
+        source = self.zip(member="a/p.jpg")
+        with zipfile.ZipFile(source, "a") as archive:
+            archive.writestr("a/q.jpg", b"")
+        with patch("tidyfiles.organizer.shutil.copy2", side_effect=AssertionError("redundant copy")):
+            result = self.execute()
+        self.assertEqual(result.extracted, 1, result.outcomes)
+        self.assertEqual((self.out / "p.jpg").read_bytes(), b"example")
+        self.assertEqual((self.out / "q.jpg").read_bytes(), b"")
+        self.assertTrue(source.exists())
+
+    def test_cross_device_member_falls_back_to_copy_before_overwrite(self):
+        from tidyfiles.organizer import _publish
+
+        source = self.zip(member="a/p.jpg")
+        self.out.mkdir()
+        target = self.out / "p.jpg"
+        target.write_bytes(b"old")
+
+        def cross_device(partial, dest, overwrite):
+            if partial.parent != dest.parent:
+                raise OSError(errno.EXDEV, "different devices")
+            _publish(partial, dest, overwrite)
+
+        with patch("tidyfiles.organizer._publish", side_effect=cross_device):
+            with patch("tidyfiles.organizer.shutil.copy2", side_effect=OSError("disk full")):
+                result = self.execute(conflict="overwrite", delete_source=True)
+            self.assertEqual(result.failed, 1)
+            self.assertTrue(source.exists())
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(list(self.out.iterdir()), [target])
+            result = self.execute(conflict="overwrite", delete_source=True)
+        self.assertEqual(result.extracted, 1, result.outcomes)
+        self.assertEqual(target.read_bytes(), b"example")
+        self.assertFalse(source.exists())
+
+    def test_changed_staged_member_fails_before_overwrite(self):
+        source = self.zip(member="a/p.jpg")
+        self.out.mkdir()
+        target = self.out / "p.jpg"
+        target.write_bytes(b"old")
+
+        def truncate(path, stage, *args):
+            archives.extract_archive(path, stage, *args)
+            (stage / "a/p.jpg").write_bytes(b"")
+
+        with patch("tidyfiles.organizer.extract_archive", side_effect=truncate):
+            result = self.execute(conflict="overwrite", delete_source=True)
+        self.assertEqual(result.failed, 1)
+        self.assertTrue(source.exists())
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertEqual(list(self.out.iterdir()), [target])
 
     def test_cancel_after_publication_keeps_source(self):
         source = self.zip()

@@ -124,20 +124,22 @@ def _print_plan(plan, scan, conflict) -> None:
     if not plan.files:
         print("没有找到要整理的文件。")
         return
-    counts = plan.counts()
+    counts = {category.key: 0 for category in CATEGORIES}
+    sizes = dict.fromkeys(counts, 0)
+    for item in plan.files:
+        for output in item.outputs:
+            key = output.category.key
+            counts[key] += 1
+            sizes[key] += output.size
     print(f"{'类型':<8}{'文件数':>8}{'大小':>12}")
     print("-" * 30)
     for category in CATEGORIES:
         count = counts[category.key]
         if not count:
             continue
-        size = sum(
-            output.size for item in plan.files for output in item.outputs
-            if output.category.key == category.key
-        )
-        print(f"{category.folder:<8}{count:>8}{human_size(size):>12}")
+        print(f"{category.folder:<8}{count:>8}{human_size(sizes[category.key]):>12}")
     print("-" * 30)
-    print(f"{'合计':<8}{sum(counts.values()):>8}{human_size(plan.total_size):>12}")
+    print(f"{'合计':<8}{sum(counts.values()):>8}{human_size(sum(sizes.values())):>12}")
     if any(item.archive for item in plan.files):
         print("预计目标（执行时复查同名文件）")
         for line in plan.preview(conflict):
