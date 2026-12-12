@@ -1,477 +1,444 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Small hand-drawn Tk widgets used by the desktop UI.
-
-Tk's native widgets are functional but visually dated, so the app uses a few
-lightweight canvas widgets for its primary controls.
-"""
+"""Small, DPI-aware Tk controls for the desktop interface."""
 
 from __future__ import annotations
 
 import tkinter as tk
-from collections.abc import Callable
-from tkinter import font as tkfont
+from tkinter import font as tkfont, ttk
 
-from .categories import Category
-
-BG = "#F3F5FA"
+BG = "#F2F5FA"
 CARD = "#FFFFFF"
-BORDER = "#E4E8F1"
-TEXT = "#182235"
-MUTED = "#6B7891"
-FAINT = "#94A3B8"
-ACCENT = "#4A63E7"
-ACCENT_DARK = "#3B53CE"
-ACCENT_SOFT = "#EEF2FF"
-ACCENT_LINE = "#C9D4FF"
-SUCCESS = "#0F9F6E"
-WARNING = "#D97706"
-DANGER = "#DC2626"
-NAVY = "#111A2E"
-NAVY_SOFT = "#1C2A48"
-FIELD_BG = "#FAFBFE"
+FIELD = "#F6F8FC"
+BORDER = "#DCE3EF"
+TEXT = "#172743"
+MUTED = "#526480"
+FAINT = "#74839A"
+ACCENT = "#3655D6"
+SOFT = "#ECF1FF"
+SUCCESS = "#087761"
+WARNING = "#A45809"
+DANGER = "#BC323A"
 
 
-def rounded_rect(
-    canvas: tk.Canvas,
-    x1: float,
-    y1: float,
-    x2: float,
-    y2: float,
-    radius: float,
-    **kwargs,
-) -> int:
-    """Draw an antialiased-looking rounded rectangle as a smooth polygon."""
-
-    radius = max(0, min(radius, (x2 - x1) / 2, (y2 - y1) / 2))
-    points = [
-        x1 + radius, y1,
-        x2 - radius, y1,
-        x2, y1,
-        x2, y1 + radius,
-        x2, y2 - radius,
-        x2, y2,
-        x2 - radius, y2,
-        x1 + radius, y2,
-        x1, y2,
-        x1, y2 - radius,
-        x1, y1 + radius,
-        x1, y1,
-    ]
-    return canvas.create_polygon(points, smooth=True, splinesteps=24, **kwargs)
-
-
-class RoundedButton(tk.Canvas):
-    """A flat, rounded button with hover and disabled states."""
-
-    def __init__(
-        self,
-        master: tk.Misc,
-        text: str,
-        command: Callable[[], None],
-        *,
-        font: tuple,
-        width: int = 120,
-        height: int = 36,
-        kind: str = "primary",
-        radius: int = 9,
-    ) -> None:
-        self._parent_bg = master.cget("bg") if isinstance(master, tk.Widget) else CARD
-        super().__init__(
-            master,
-            width=width,
-            height=height,
-            bg=self._parent_bg,
-            highlightthickness=0,
-            bd=0,
-            takefocus=1,
-        )
-        self._text = text
-        self._command = command
-        self._font = font
-        self._kind = kind
-        self._radius = radius
-        self._enabled = True
-        self._hover = False
-        self._focused = False
-        self._width = width
-        self._height = height
-        self._shape: int | None = None
-        self._label: int | None = None
-        self.bind("<Button-1>", self._on_click)
-        self.bind("<Enter>", self._on_enter)
-        self.bind("<Leave>", self._on_leave)
-        self.bind("<Return>", self._on_click)
-        self.bind("<space>", self._on_click)
-        self.bind("<FocusIn>", self._on_focus)
-        self.bind("<FocusOut>", self._on_blur)
-        self._render()
-
-    def _palette(self) -> tuple[str, str, str]:
-        if not self._enabled:
-            if self._kind == "primary":
-                return "#E8EDF6", FAINT, ""
-            return "#F5F7FB", "#B0BACB", BORDER
-        if self._kind == "primary":
-            return (ACCENT_DARK if self._hover else ACCENT), "#FFFFFF", ""
-        if self._kind == "secondary":
-            return ("#F4F7FF" if self._hover else CARD), TEXT, BORDER
-        if self._kind == "danger":
-            return ("#FEF2F2" if self._hover else CARD), DANGER, "#FECACA"
-        # ghost
-        return (ACCENT_SOFT if self._hover else self._parent_bg), ACCENT, ""
-
-    def _render(self) -> None:
-        fill, foreground, outline = self._palette()
-        self.delete("all")
-        self._shape = rounded_rect(
-            self,
-            1,
-            1,
-            self._width - 1,
-            self._height - 1,
-            self._radius,
-            fill=fill,
-            outline=outline or fill,
-            width=1,
-        )
-        if self._focused and self._enabled:
-            self.itemconfigure(self._shape, outline=ACCENT_LINE, width=2)
-        self._label = self.create_text(
-            self._width / 2,
-            self._height / 2 + 0.5,
-            text=self._text,
-            fill=foreground,
-            font=self._font,
-        )
-        self.configure(cursor="hand2" if self._enabled else "arrow")
-
-    def _on_click(self, _event: tk.Event | None = None) -> None:
-        if not self._enabled:
-            return
-        self.focus_set()
-        self._command()
-
-    def _on_enter(self, _event: tk.Event | None = None) -> None:
-        if not self._enabled:
-            return
-        self._hover = True
-        self._render()
-
-    def _on_leave(self, _event: tk.Event | None = None) -> None:
-        self._hover = False
-        self._render()
-
-    def _on_focus(self, _event: tk.Event | None = None) -> None:
-        self._focused = True
-        self._render()
-
-    def _on_blur(self, _event: tk.Event | None = None) -> None:
-        self._focused = False
-        self._render()
-
-    def set_enabled(self, enabled: bool) -> None:
-        if self._enabled != enabled:
-            self._enabled = enabled
-            self._hover = False
-            self._render()
-
-    def set_text(self, text: str) -> None:
-        if self._text != text:
-            self._text = text
-            self._render()
-
-    def set_kind(self, kind: str) -> None:
-        if self._kind != kind:
-            self._kind = kind
-            self._render()
-
-
-class SwitchToggle(tk.Canvas):
-    """A compact switch with an explanatory label."""
-
-    def __init__(
-        self,
-        master: tk.Misc,
-        text: str,
-        variable: tk.BooleanVar,
-        command: Callable[[], None],
-        *,
-        font: tuple,
-        width: int = 176,
-        height: int = 30,
-    ) -> None:
-        self._parent_bg = master.cget("bg") if isinstance(master, tk.Widget) else CARD
-        super().__init__(
-            master,
-            width=width,
-            height=height,
-            bg=self._parent_bg,
-            highlightthickness=0,
-            bd=0,
-            takefocus=1,
-            cursor="hand2",
-        )
-        self._text = text
-        self._variable = variable
-        self._command = command
-        self._font = font
-        self._width = width
-        self._height = height
-        self._hover = False
-        self.bind("<Button-1>", self._toggle)
-        self.bind("<Return>", self._toggle)
-        self.bind("<space>", self._toggle)
-        self.bind("<Enter>", self._enter)
-        self.bind("<Leave>", self._leave)
-        self.bind("<FocusIn>", lambda _event: self.refresh())
-        self.bind("<FocusOut>", lambda _event: self.refresh())
-        self.refresh()
-
-    def refresh(self) -> None:
-        self.delete("all")
-        on = self._variable.get()
-        track_fill = ACCENT if on else "#CDD6E5"
-        if self._hover:
-            track_fill = ACCENT_DARK if on else "#B9C5D8"
-        rounded_rect(self, 2, 7, 34, 25, 9, fill=track_fill, outline=track_fill)
-        knob_x = 25 if on else 11
-        self.create_oval(
-            knob_x - 6,
-            10,
-            knob_x + 6,
-            22,
-            fill="#FFFFFF",
-            outline="",
-        )
-        self.create_text(
-            43,
-            self._height / 2,
-            text=self._text,
-            anchor="w",
-            font=self._font,
-            fill=TEXT if on else MUTED,
-        )
-        if self.focus_get() is self:
-            self.create_rectangle(
-                1,
-                1,
-                self._width - 1,
-                self._height - 1,
-                outline=ACCENT_LINE,
-                width=1,
+class Theme:
+    def __init__(self, root):
+        self.scale = min(max(1.0, round(root.winfo_fpixels("1i") / 96, 2)),
+                         root.winfo_screenwidth() / 872, root.winfo_screenheight() / 604)
+        families = set(tkfont.families(root))
+        ui = next((name for name in ("Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC")
+                   if name in families), tkfont.nametofont("TkDefaultFont").actual("family"))
+        display = "Segoe UI" if "Segoe UI" in families else ui
+        self.fonts = {
+            name: tkfont.Font(root, family=family, size=-self(size), weight=weight)
+            for name, family, size, weight in (
+                ("ui", ui, 14, "normal"), ("small", ui, 13, "normal"),
+                ("label", ui, 13, "bold"), ("section", ui, 16, "bold"),
+                ("title", display, 21, "bold"), ("stat", display, 23, "bold"),
+                ("compact", display, 17, "bold"),
+                ("button", ui, 14, "bold"), ("number", display, 14, "normal"),
             )
+        }
 
-    def _toggle(self, _event: tk.Event | None = None) -> None:
-        self.focus_set()
-        self._variable.set(not self._variable.get())
-        self.refresh()
-        self._command()
-
-    def _enter(self, _event: tk.Event | None = None) -> None:
-        self._hover = True
-        self.refresh()
-
-    def _leave(self, _event: tk.Event | None = None) -> None:
-        self._hover = False
-        self.refresh()
+    def __call__(self, px: float) -> int:
+        return round(self.scale * px)
 
 
-class CategoryChip(tk.Frame):
-    """A selectable category tile with live file count."""
-
-    def __init__(
-        self,
-        master: tk.Misc,
-        category: Category,
-        variable: tk.BooleanVar,
-        command: Callable[[], None],
-        *,
-        font: tuple,
-        count_font: tuple,
-        height: int = 42,
-    ) -> None:
-        super().__init__(
-            master,
-            bg=CARD,
-            height=height,
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT_LINE,
-            takefocus=1,
-            cursor="hand2",
-        )
-        self.grid_propagate(False)
-        self.pack_propagate(False)
-        self.category = category
-        self.variable = variable
-        self._command = command
-        self._enabled = True
-        self._hover = False
-        self._count = 0
-
-        self.accent = tk.Frame(self, bg=category.color, width=3)
-        self.accent.pack(side="left", fill="y")
-        self.accent.pack_propagate(False)
-
-        self.check = tk.Canvas(
-            self, width=18, height=18, bg=CARD, highlightthickness=0, bd=0
-        )
-        self.check.pack(side="left", padx=(9, 0), pady=10)
-
-        self.name_label = tk.Label(
-            self,
-            text=category.folder,
-            bg=CARD,
-            fg=TEXT,
-            font=font,
-            anchor="w",
-        )
-        self.name_label.pack(side="left", padx=(7, 2))
-
-        self.count_label = tk.Label(
-            self,
-            text="0",
-            bg=CARD,
-            fg=FAINT,
-            font=count_font,
-        )
-        self.count_label.pack(side="right", padx=(2, 10))
-
-        self._targets = [
-            self,
-            self.accent,
-            self.check,
-            self.name_label,
-            self.count_label,
-        ]
-        for widget in self._targets:
-            widget.bind("<Button-1>", self._toggle)
-            widget.bind("<Enter>", self._enter)
-            widget.bind("<Leave>", self._leave)
-        self.bind("<Return>", self._toggle)
-        self.bind("<space>", self._toggle)
-        self.bind("<FocusIn>", lambda _event: self._paint())
-        self.bind("<FocusOut>", lambda _event: self._paint())
-        self._paint()
-
-    def _toggle(self, _event: tk.Event | None = None) -> None:
-        if not self._enabled:
-            return
-        self.focus_set()
-        self.variable.set(not self.variable.get())
-        self._paint()
-        self._command()
-
-    def _enter(self, _event: tk.Event | None = None) -> None:
-        if self._enabled:
-            self._hover = True
-            self._paint()
-
-    def _leave(self, _event: tk.Event | None = None) -> None:
-        self._hover = False
-        self._paint()
-
-    def set_enabled(self, enabled: bool) -> None:
-        self._enabled = enabled
-        self.configure(cursor="hand2" if enabled else "arrow")
-        self._paint()
-
-    def set_count(self, count: int) -> None:
-        self._count = count
-        self.count_label.configure(text=str(count))
-        self._paint()
-
-    def refresh(self) -> None:
-        self._paint()
-
-    def _paint(self) -> None:
-        selected = bool(self.variable.get()) and self._enabled
-        if not self._enabled:
-            background = "#FAFBFD"
-        elif selected:
-            background = "#F5F7FF"
-        elif self._hover:
-            background = "#F8FAFE"
+def fit(text, font, width):
+    """Keep both ends of long paths, measuring CJK and Latin glyphs in pixels."""
+    text = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    if width <= 1 or font.measure(text) <= width:
+        return text
+    low, high = 0, len(text)
+    result = "…"
+    while high - low > 1:
+        length = (low + high) // 2
+        left = (length+1)//2
+        candidate = text[:left] + "…" + text[len(text)-(length-left):]
+        if font.measure(candidate) <= width:
+            low = length
+            result = candidate
         else:
-            background = CARD
-
-        border = ACCENT_LINE if selected else ("#D6DEEE" if self._hover else BORDER)
-        if self.focus_get() is self and self._enabled:
-            border = ACCENT
-        self.configure(bg=background, highlightbackground=border)
-        for widget in (self.check, self.name_label, self.count_label):
-            widget.configure(bg=background)
-
-        self.check.delete("all")
-        outline = ACCENT if selected else ("#C5CFDF" if self._enabled else "#DDE4EE")
-        fill = ACCENT if selected else background
-        self.check.create_oval(1, 1, 17, 17, fill=fill, outline=outline, width=1.4)
-        if selected:
-            self.check.create_line(
-                5,
-                9,
-                8,
-                12,
-                13,
-                6,
-                fill="#FFFFFF",
-                width=2,
-                capstyle="round",
-                joinstyle="round",
-            )
-        self.accent.configure(bg=self.category.color if self._enabled else "#DDE4EE")
-        self.name_label.configure(fg=TEXT if self._enabled else "#A4AEC0")
-        count_color = self.category.color if self._count and self._enabled else FAINT
-        self.count_label.configure(fg=count_color)
+            high = length
+    return result
 
 
-class StepBadge(tk.Canvas):
-    def __init__(self, master: tk.Misc, number: int, *, background: str = CARD) -> None:
-        super().__init__(
-            master,
-            width=24,
-            height=24,
-            bg=background,
-            highlightthickness=0,
-            bd=0,
-        )
-        self.create_oval(1, 1, 23, 23, fill=ACCENT_SOFT, outline="")
-        self.create_text(
-            12,
-            12,
-            text=str(number),
-            fill=ACCENT,
-            font=("Segoe UI", 9, "bold"),
+def rounded(canvas, x, y, w, h, r, fill, outline=""):
+    canvas.create_polygon(
+        x+r, y, w-r, y, w, y, w, y+r, w, h-r, w, h, w-r, h,
+        x+r, h, x, h, x, h-r, x, y+r, x, y,
+        smooth=True, splinesteps=16, fill=fill, outline=outline,
+    )
+
+
+# Line icons on an 18px grid. No symbol font or platform-specific emoji needed.
+_ICONS = {
+    "folder": ((2, 5, 2, 3, 7, 3, 9, 5, 16, 5, 16, 15, 2, 15, 2, 5), (2, 7, 16, 7)),
+    "archive": ((3, 3, 15, 3, 15, 16, 3, 16, 3, 3), (2, 3, 2, 1, 16, 1, 16, 3),
+                (9, 4, 9, 5), (9, 7, 9, 8), (8, 10, 10, 10, 10, 12, 8, 12, 8, 10)),
+    "types": tuple((x, y, x+5, y, x+5, y+5, x, y+5, x, y)
+                   for x in (2, 11) for y in (2, 11)),
+    "settings": ((2, 5, 5, 5), (10, 5, 16, 5), (5, 3, 9, 3, 9, 7, 5, 7, 5, 3),
+                 (2, 13, 9, 13), (14, 13, 16, 13), (9, 11, 13, 11, 13, 15, 9, 15, 9, 11)),
+    "shield": ((9, 1, 16, 4, 15, 11, 13, 14, 9, 17, 5, 14, 3, 11, 2, 4, 9, 1),
+               (6, 9, 8, 11, 12, 7)),
+    "warning": ((9, 1, 17, 16, 1, 16, 9, 1), (9, 6, 9, 10), (9, 13, 9, 13.2)),
+    "file": ((4, 1, 11, 1, 15, 5, 15, 17, 4, 17, 4, 1), (10, 2, 10, 6, 14, 6),
+             (7, 9, 12, 9), (7, 12, 11, 12)),
+    "image": ((2, 2, 16, 2, 16, 16, 2, 16, 2, 2), (2, 13, 7, 8, 11, 12, 13, 10, 16, 13),
+              (12, 6, 12, 6.5)),
+    "arrow": ((3, 9, 15, 9), (10, 4, 15, 9, 10, 14)),
+    "external": ((4, 14, 14, 4), (6, 4, 14, 4, 14, 12)),
+}
+
+
+def draw_icon(canvas, name, x, y, size, color):
+    scale = size / 18
+    for line in _ICONS[name]:
+        canvas.create_line(
+            *(v * scale + (y if i % 2 else x) for i, v in enumerate(line)),
+            fill=color, width=max(1, 1.55 * scale), capstyle="round", joinstyle="round",
         )
 
 
-def choose_fonts(root: tk.Misc) -> dict[str, tuple]:
-    """Pick attractive fonts that exist on the current platform."""
+def icon(parent, theme, name, color=ACCENT, size=18):
+    s = theme(size)
+    widget = tk.Canvas(parent, bg=parent["bg"], width=s, height=s, bd=0, highlightthickness=0)
+    draw_icon(widget, name, 0, 0, s, color)
+    return widget
 
-    families = set(tkfont.families(root))
-    if "Microsoft YaHei UI" in families:
-        ui = "Microsoft YaHei UI"
-    elif "PingFang SC" in families:
-        ui = "PingFang SC"
-    elif "Noto Sans CJK SC" in families:
-        ui = "Noto Sans CJK SC"
-    else:
-        ui = "Segoe UI" if "Segoe UI" in families else "TkDefaultFont"
-    display = "Segoe UI" if "Segoe UI" in families else ui
-    mono = "Cascadia Mono" if "Cascadia Mono" in families else "Consolas"
-    return {
-        "ui": (ui, 10),
-        "small": (ui, 9),
-        "tiny": (ui, 8),
-        "label": (ui, 9, "bold"),
-        "body_bold": (ui, 10, "bold"),
-        "section": (ui, 12, "bold"),
-        "title": (display, 18, "bold"),
-        "subtitle": (ui, 9),
-        "stat": (display, 24, "bold"),
-        "stat_small": (display, 13, "bold"),
-        "mono": (mono, 9),
-        "button": (ui, 10, "bold"),
-        "button_small": (ui, 9, "bold"),
-        "display": (display, 11, "bold"),
-    }
+
+class Button(tk.Canvas):
+    """Keyboard accessible button, link, or tab with a visible focus ring."""
+
+    def __init__(self, parent, theme, text, command, *, kind="link", width=None,
+                 height=28, glyph=None, font="small"):
+        self.p, self.text, self.command = theme, text, command
+        self.kind, self.glyph, self.font = kind, glyph, theme.fonts[font]
+        self.enabled, self.hover, self.active = True, False, False
+        self.bg = parent["bg"]
+        w = theme(width) if width else self.font.measure(text) + theme(12 + (21 if glyph else 0))
+        super().__init__(parent, width=w, height=theme(height), bg=self.bg, takefocus=1,
+                         cursor="hand2", bd=0, highlightthickness=0)
+        self.bind("<Button-1>", self._press)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<space>", lambda e: self.invoke())
+        self.bind("<Return>", lambda e: self.invoke() if not e.state & 4 else None)
+        for event in ("<FocusIn>", "<FocusOut>", "<Configure>"):
+            self.bind(event, self._paint)
+        self.bind("<Enter>", lambda e: self.update_style(hover=True))
+        self.bind("<Leave>", lambda e: self.update_style(hover=False))
+        self.pressed = False
+
+    def _press(self, event):
+        if self.enabled:
+            self.focus_set()
+            self.pressed = True
+
+    def _release(self, event):
+        pressed, self.pressed = self.pressed, False
+        if pressed and 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height():
+            self.invoke()
+
+    def invoke(self):
+        if self.enabled:
+            self.command()
+        return "break"
+
+    def update_style(self, **changes):
+        if all(getattr(self, key) == value for key, value in changes.items()):
+            return
+        for key, value in changes.items():
+            setattr(self, key, value)
+        if "enabled" in changes:
+            self.configure(takefocus=int(self.enabled), cursor="hand2" if self.enabled else "arrow")
+        self._paint()
+
+    def _paint(self, event=None):
+        p, w, h = self.p, self.winfo_width(), self.winfo_height()
+        self.delete("all")
+        bg, fg, border = self.bg, ACCENT, ""
+        if self.kind in ("primary", "danger"):
+            bg, fg = (DANGER if self.kind == "danger" else ACCENT), CARD
+            if self.hover:
+                bg = "#9F252F" if self.kind == "danger" else "#2842B9"
+            if not self.enabled:
+                bg, fg = "#DFE6F2", MUTED
+        else:
+            if self.hover and self.enabled:
+                bg = SOFT
+            if self.kind == "secondary":
+                fg, border = TEXT, "#CAD4E3"
+            if self.kind == "tab":
+                fg = ACCENT if self.active else MUTED
+            if not self.enabled:
+                fg = FAINT
+        rounded(self, 1, 1, w-1, h-1, p(6), bg, border)
+        if self.focus_get() is self and self.enabled:
+            rounded(self, 2, 2, w-2, h-2, p(5), "", "#8199FF")
+        if self.active:
+            self.create_rectangle(p(6), h-p(3), w-p(6), h, outline="", fill=ACCENT)
+        if self.glyph:
+            draw_icon(self, self.glyph, (w-self.font.measure(self.text)-p(21))/2,
+                      (h-p(16))/2, p(16), fg)
+        self.create_text((w + (p(21) if self.glyph else 0))/2, h/2,
+                         text=self.text, font=self.font, fill=fg)
+
+
+class Check(Button):
+    """A checkbox, switch, or category row with the same input bindings."""
+
+    def __init__(self, parent, theme, text, variable, command, *, kind="check",
+                 height=26, font="small", width=None):
+        self.variable, self.callback, self.count = variable, command, 0
+        if width is None:
+            width = theme.fonts[font].measure(text) / theme.scale + (47 if kind == "switch" else 27)
+        super().__init__(parent, theme, text, self._toggle, kind=kind,
+                         width=width, height=height, font=font)
+        variable.trace_add("write", lambda *_: self._paint())
+
+    def _toggle(self):
+        self.variable.set(not self.variable.get())
+        self.callback()
+
+    def _paint(self, event=None):
+        p, w, h = self.p, self.winfo_width(), self.winfo_height()
+        chip = self.kind == "chip"
+        on = (self.variable.get() or self.active) and (not chip or self.count > 0)
+        color = DANGER if self.kind == "delete" and on else ACCENT
+        fg = TEXT if self.enabled else FAINT
+        bg = SOFT if chip and on else FIELD if self.hover and self.enabled else CARD
+        self.delete("all")
+        border = ACCENT if self.focus_get() is self and self.enabled else ""
+        if chip and not border:
+            border = "#BDCBFF" if on else BORDER
+        rounded(self, 1, 1, w-1, h-1, p(5), bg, border)
+        cy = h/2
+        if self.kind == "switch":
+            x = w - p(38)
+            fill = color if on else "#8796AC"
+            radius = p(10)
+            for center in (x+p(10), x+p(26)):
+                self.create_oval(center-radius, cy-radius, center+radius, cy+radius,
+                                 fill=fill, outline="")
+            self.create_rectangle(x+p(10), cy-radius, x+p(26), cy+radius, fill=fill, outline="")
+            x += p(26 if on else 10)
+            r = p(7)
+            self.create_oval(x-r, cy-r, x+r, cy+r, fill=CARD, outline="")
+            left = 2
+        else:
+            x, r = p(9 if chip else 3), p(7)
+            line = "#8F9FB5" if self.enabled else "#C7D0DF"
+            rounded(self, x, cy-r, x+2*r, cy+r, p(3), color if on else bg, color if on else line)
+            if on:
+                self.create_line(x+p(3), cy, x+p(6), cy+p(3), x+p(11), cy-p(3),
+                                 fill=CARD, width=p(2), capstyle="round", joinstyle="round")
+            left = x + p(21)
+        if on and self.kind == "delete":
+            fg = DANGER
+        self.create_text(left, cy, text=self.text, font=self.font, fill=fg, anchor="w")
+        if chip:
+            self.create_text(w-p(10), cy, text=f"{self.count:,}", anchor="e",
+                             font=p.fonts["number"], fill=color if on else MUTED if self.count else FAINT)
+
+
+class ScrollPanel(tk.Frame):
+    """Keep the settings reachable even on a short work area."""
+
+    def __init__(self, root, parent, theme):
+        super().__init__(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        self.theme = theme
+        self.sections = []
+        self.padding = theme(9)
+        self.canvas = tk.Canvas(self, width=theme(366), height=1, bg=CARD, bd=0,
+                                highlightthickness=0, yscrollincrement=theme(16))
+        self.bar = ttk.Scrollbar(self, command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.bar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=CARD)
+        self.window = self.canvas.create_window(0, 0, anchor="nw", window=self.inner)
+        self.canvas.bind("<Configure>", self._resize)
+        self.inner.bind("<Configure>", self._resize)
+        root.bind("<MouseWheel>", self._wheel, add="+")
+        root.bind("<Button-4>", self._wheel, add="+")
+        root.bind("<Button-5>", self._wheel, add="+")
+        root.bind("<FocusIn>", self._reveal, add="+")
+
+    def _resize(self, event):
+        self.canvas.itemconfigure(self.window, width=self.canvas.winfo_width())
+        height = self.inner.winfo_reqheight()
+        # At fractional scaling a few extra pixels can hide just the last
+        # control. Trade a little inter-section space before adding a bar.
+        if self.sections and height > 1:
+            content = sum(section.winfo_reqheight() for section in self.sections) + len(self.sections)-1
+            padding = (self.canvas.winfo_height() - content) // (2*len(self.sections))
+            if not self.theme(5) <= padding <= self.theme(9):
+                padding = self.theme(9)
+            if padding != self.padding:
+                self.padding = padding
+                for section in self.sections:
+                    section.pack_configure(pady=padding)
+        self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), height))
+        if height > self.canvas.winfo_height():
+            if not self.bar.winfo_manager():
+                self.bar.pack(side="right", fill="y", before=self.canvas)
+        else:
+            self.bar.pack_forget()
+            self.canvas.yview_moveto(0)
+
+    def _wheel(self, event):
+        if str(event.widget).startswith(str(self) + "."):
+            self.canvas.yview_scroll(-3 if event.num == 4 or event.delta > 0 else 3, "units")
+            return "break"
+
+    def _reveal(self, event):
+        widget = event.widget
+        if not str(widget).startswith(str(self.inner) + "."):
+            return
+        y = widget.winfo_rooty() - self.canvas.winfo_rooty()
+        overflow = y + widget.winfo_height() - self.canvas.winfo_height()
+        if y < 0 or overflow > 0:
+            margin = int(self.canvas["yscrollincrement"])
+            offset = y-margin if y < 0 else overflow+margin
+            self.canvas.yview_moveto((self.canvas.canvasy(0)+offset)/self.inner.winfo_height())
+
+
+class FileTable(tk.Canvas):
+    """A keyboard-navigable list that only lays out the visible rows."""
+
+    def __init__(self, parent, theme, on_select, on_open):
+        super().__init__(parent, bg=CARD, bd=0, highlightthickness=0, takefocus=1,
+                         height=1, width=1)
+        self.p, self.on_select = theme, on_select
+        self.header = theme(34)
+        self.bar = ttk.Scrollbar(parent, command=self._scroll)
+        self.rows = []
+        self.plan = None
+        self.tab = "files"
+        self.first = self.index = 0
+        self._paint_id = None
+        for event in ("<Configure>", "<FocusIn>", "<FocusOut>"):
+            self.bind(event, self._schedule)
+        self.bind("<Button-1>", self._click)
+        self.bind("<Double-Button-1>", lambda e: on_open() if e.y >= self.header else None)
+        self.bind("<Return>", lambda e: on_open() if not e.state & 4 else None)
+        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind(event, self._wheel)
+        for key in ("Up", "Down", "Home", "End", "Prior", "Next"):
+            self.bind("<" + key + ">", self._key)
+
+    @property
+    def capacity(self):
+        return max(1, round((self.winfo_height() - self.header) / self.p(38)))
+
+    @property
+    def line(self):
+        return max(1, self.winfo_height()-self.header) / self.capacity
+
+    def display(self, preview, tab):
+        self.tab = tab
+        self.plan = preview.plan if preview else None
+        self.rows = getattr(preview, tab) if preview else []
+        self.first = self.index = 0
+        self.on_select(self.rows[0] if self.rows else None)
+        self._schedule()
+
+    def _schedule(self, event=None):
+        if self._paint_id is None:
+            self._paint_id = self.after_idle(self._paint)
+
+    def _scroll(self, action, value, unit=None):
+        if action == "moveto":
+            target = round(float(value) * len(self.rows))
+        else:
+            target = self.first + int(value) * (self.capacity if unit == "pages" else 1)
+        self.first = max(0, min(target, len(self.rows) - self.capacity))
+        self._schedule()
+
+    def _wheel(self, event):
+        self._scroll("scroll", -3 if event.num == 4 or event.delta > 0 else 3)
+        return "break"
+
+    def _key(self, event):
+        if self.rows:
+            i = self.index
+            target = {"Up": i-1, "Down": i+1, "Home": 0, "End": len(self.rows)-1,
+                      "Prior": i-self.capacity, "Next": i+self.capacity}
+            self._select(max(0, min(target[event.keysym], len(self.rows)-1)))
+        return "break"
+
+    def _click(self, event):
+        self.focus_set()
+        index = self.first + int((event.y-self.header)/self.line)
+        if event.y >= self.header and index < len(self.rows):
+            self._select(index)
+
+    def _select(self, index):
+        self.index = index
+        self.first = min(index, max(self.first, index - self.capacity + 1))
+        self.on_select(self.rows[index])
+        self._schedule()
+
+    def _columns(self, w):
+        p = self.p
+        if self.tab == "packages":
+            return ("压缩包", "解压工具", "选中 / 全部", "检查结果"), (0.32, 0.22, 0.19, 0.27)
+        if self.tab == "categories":
+            return ("文件类型", "已选文件", "其中包内", "合计大小"), (0.34, 0.22, 0.22, 0.22)
+        dest = "原因 / 预计位置" if self.tab == "skipped" else "预计输出"
+        if w < p(550):
+            return ("文件名", "来自", dest, "处理"), (0.28, 0.24, 0.32, 0.16)
+        return ("文件名", "来自", dest, "大小", "处理"), (0.26, 0.22, 0.28, 0.13, 0.11)
+
+    def _paint(self):
+        self._paint_id = None
+        self.delete("all")
+        p, n, visible = self.p, len(self.rows), self.capacity
+        self.first = max(0, min(self.first, n-visible))
+        if n > visible:
+            self.bar.place(relx=1, y=self.header, anchor="ne", relheight=1, height=-self.header)
+            self.bar.set(self.first/n, (self.first+visible)/n)
+        else:
+            self.bar.place_forget()
+        if not n:
+            return
+        w = max(1, self.winfo_width() - (self.bar.winfo_reqwidth() if n > visible else 0))
+        headings, shares = self._columns(w)
+        self.create_rectangle(0, 0, self.winfo_width(), self.header, outline="", fill=FIELD)
+        starts = [round(w * sum(shares[:i])) for i in range(len(shares)+1)]
+        for i, title in enumerate(headings):
+            x = starts[i] + p(14 if not i else 6)
+            self.create_text(x, self.header/2, anchor="w", text=title,
+                             font=p.fonts["label"], fill=MUTED)
+        line = self.line
+        for index in range(self.first, min(n, self.first+visible)):
+            y = self.header + (index-self.first) * line
+            row = self.rows[index]
+            if self.index == index:
+                self.create_rectangle(0, y, w, y+line, fill=SOFT, outline="")
+                self.create_rectangle(0, y, p(3), y+line, fill=ACCENT, outline="")
+                if self.focus_get() is self:
+                    self.create_rectangle(1, y, w-1, y+line-1, outline="#98ADFC")
+            self.create_line(p(14), y+line-1, w, y+line-1, fill="#ECF0F5")
+            values = row.cells(self.plan)
+            if len(values) > len(shares):
+                values = (*values[:3], values[-1])
+            cy = y+line/2
+            glyph, color = "file", MUTED
+            if self.tab == "packages":
+                glyph = "archive"
+            elif self.tab == "categories":
+                glyph = "folder"
+            elif getattr(row, "output", None) and row.output.category.key == "images":
+                glyph, color = "image", ACCENT
+            if row.action == "error":
+                glyph, color = "warning", DANGER
+            draw_icon(self, glyph, p(14), cy-p(8), p(16), color)
+            for i, text in enumerate(values):
+                x = starts[i] + p(37 if i == 0 else 6)
+                color = TEXT if i in (0, 2) else MUTED
+                if i == len(values)-1 and row.action:
+                    color = {"renamed": WARNING, "overwrite": DANGER, "error": DANGER,
+                             "copy": SUCCESS, "extract": SUCCESS}.get(row.action, MUTED)
+                font = p.fonts["small"]
+                self.create_text(x, cy, anchor="w", fill=color, font=font,
+                                 text=fit(text, font, starts[i+1]-x-p(6)))

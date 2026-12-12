@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Desktop preview and Tk integration tests. Never read or save user settings."""
+
+import json
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from tidyfiles.gui_preview import Options, build_preview, scan
+from tidyfiles.organizer import ConflictPolicy, Organizer
+from tidyfiles.settings import DEFAULT_SETTINGS
+
+
+class Fixtures(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.source, self.output = self.base / "素材", self.base / "结果"
+        self.source.mkdir()
+        self.image = (Path(__file__).resolve().parents[1] / "tidyfiles/assets/logo_48.png").read_bytes()
+
+    def package(self, name, partial=False):
+        with zipfile.ZipFile(self.source / name, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("photos/封面.png", self.image)
+            if partial:
+                archive.writestr("说明.txt", "保留")
+
+
+class DesktopPreviewTests(Fixtures):
+    def setUp(self):
+        super().setUp()
+        self.engine = Organizer()
+        self.options = Options(str(self.source), str(self.output), True, True, "builtin", "",
+                               True, frozenset({"images"}), ConflictPolicy.RENAME)
+        self.cancel = threading.Event()
+
+    def test_reservations_match_actual_outputs_for_every_policy(self):
+        self.package("a.zip")
+        self.package("b.zip", partial=True)
+        (self.source / "封面.png").write_bytes(self.image)
+        inventory, _ = scan(self.engine, self.options, None, self.cancel)
+        for policy in ConflictPolicy:
+            with self.subTest(policy=policy):
+                destination = self.output / policy.value
+                folder = destination / "图片"
+                folder.mkdir(parents=True)
+                (folder / "封面.png").write_bytes(b"existing")
+                options = replace(self.options, conflict=policy, destination=str(destination))
+                cached, path = scan(self.engine, options, inventory, self.cancel)
+                self.assertIs(cached, inventory)
+                view = build_preview(self.engine, options, cached, path, self.cancel)
+                self.assertEqual(len(view.conflicts), 3)
+                self.assertEqual(view.packed, 2)
+                self.assertEqual(view.size, 3*len(self.image))
+                self.assertEqual(view.writes, 0 if policy == ConflictPolicy.SKIP else 3)
+                self.assertEqual(view.disposition(view.files[1], True), "保留原包")
+                result = self.engine.execute(view.plan, conflict=policy, save_report=False)
+                self.assertFalse(result.failed)
+                actual = [item.members[0].target if item.members else item.target for item in result.outcomes]
+                self.assertEqual(actual, [row.target for row in view.files])
+                self.assertEqual(len(view.skipped), result.skipped)
+
+    def test_output_exclusion_recomputed_and_flat_mode_uses_all_files(self):
+        self.package("旅行.zip")
+        nested = self.source / "结果"
+        nested.mkdir()
+        (nested / "说明.txt").write_bytes(b"keep")
+        before, _ = scan(self.engine, self.options, None, self.cancel)
+        options = replace(self.options, destination=str(nested))
+        after, _ = scan(self.engine, options, before, self.cancel)
+        self.assertEqual((before.counts["documents"], after.counts["documents"]), (1, 0))
+        options = replace(options, extract=False, categorized=False, selected=frozenset())
+        inventory, path = scan(self.engine, options, after, self.cancel)
+        view = build_preview(self.engine, options, inventory, path, self.cancel)
+        self.assertEqual([row.target for row in view.files], [nested / "旅行.zip"])
+
+    def test_unreadable_package_no_match_and_bad_target_are_visible(self):
+        self.package("图.zip")
+        (self.source / "坏.zip").write_bytes(b"broken")
+        with zipfile.ZipFile(self.source / "书.zip", "w") as archive:
+            archive.writestr("说明.txt", "abc")
+        self.output.mkdir()
+        (self.output / "图片").write_bytes(b"blocked")
+        inventory, path = scan(self.engine, self.options, None, self.cancel)
+        view = build_preview(self.engine, self.options, inventory, path, self.cancel)
+        self.assertEqual(len(view.packages), 3)
+        self.assertEqual(len(view.skipped), 3)
+        self.assertEqual(view.writes, 0)
+        self.assertTrue(all(view.disposition(row, True) == "保留原包" for row in view.packages))
+
+    def test_bad_output_stops_only_the_rest_of_that_package(self):
+        self.package("a.zip", partial=True)
+        (self.source / "说明.txt").write_bytes(b"ordinary")
+        self.output.mkdir()
+        (self.output / "图片").write_bytes(b"blocked")
+        options = replace(self.options, selected=frozenset({"images", "documents"}))
+        inventory, path = scan(self.engine, options, None, self.cancel)
+        view = build_preview(self.engine, options, inventory, path, self.cancel)
+        self.assertEqual([row.action for row in view.files], ["error", "blocked", "copy"])
+        self.assertEqual(view.writes, 1)
+        result = self.engine.execute(view.plan, save_report=False)
+        self.assertEqual(result.failed, 1)
+        self.assertEqual(result.outcomes[-1].target, view.files[-1].target)
+        self.assertEqual(view.files[-1].target.read_bytes(), b"ordinary")
+
+
+class WindowTests(Fixtures):
+    def setUp(self):
+        super().setUp()
+        try:
+            import tkinter as tk
+        except ImportError:
+            self.skipTest("Tkinter is unavailable")
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"No Tk display: {error}")
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        from tidyfiles import gui
+
+        for target, value in (("tidyfiles.gui.load_settings", dict(DEFAULT_SETTINGS)),
+                              ("tidyfiles.gui.save_settings", True),
+                              ("tidyfiles.gui.messagebox.askokcancel", True),
+                              ("tidyfiles.gui.messagebox.showinfo", None),
+                              ("tidyfiles.gui.messagebox.showwarning", None),
+                              ("tidyfiles.gui.messagebox.showerror", None),
+                              ("tidyfiles.gui.find_bsdtar", None),
+                              ("tidyfiles.gui.find_7zip", ("", frozenset())),
+                              ("tidyfiles.organizer.reports_dir", self.base / "reports")):
+            mock = patch(target, return_value=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.errors = []
+        self.root.report_callback_exception = lambda kind, error, tb: self.errors.append(error)
+        self.app = gui.TidyFilesApp(self.root)
+        self.addCleanup(lambda: self.root.after_cancel(self.app.poll))
+        self.addCleanup(self.app._invalidate)
+        self.app.source_var.set(str(self.source))
+        self.app.destination_var.set(str(self.output))
+
+    def wait(self, condition=None):
+        app = self.app
+        deadline = time.monotonic()+15
+        while True:
+            self.root.update()
+            if self.errors:
+                raise self.errors[0]
+            if (condition() if condition else not (app.scanning or app.busy or app.probe_pending)):
+                break
+            if time.monotonic() > deadline:
+                self.fail(app.status_detail)
+            time.sleep(.01)
+
+    def test_cross_package_selection_execution_and_refresh(self):
+        for n in range(32):
+            self.package(f"图集{n:02}.zip", partial=True)
+        app = self.app
+        self.assertFalse(app.extract_var.get() or app.delete_var.get())
+        app.extract_check.invoke()
+        self.wait()
+        self.assertEqual(len(app.preview.files), 64)
+        app.selection_buttons["images"].invoke()
+        self.assertFalse(app.start_btn.enabled)
+        self.wait()
+        self.assertEqual(len(app.preview.conflicts), 31)
+        app.tabs["conflicts"][0].invoke()
+        self.assertIn("封面 (1).png", app._row_details()[1])
+        expected = [row.target for row in app.preview.files]
+        self.assertFalse(self.output.exists())
+        app.start_btn.invoke()
+        self.assertTrue(app.busy)
+        self.wait()
+        self.assertCountEqual(list((self.output / "图片").iterdir()), expected)
+        self.assertTrue(all(path.read_bytes() == self.image for path in expected))
+        self.assertEqual(len(list(self.source.glob("*.zip"))), 32)
+        self.assertFalse((self.output / "文档").exists())
+        report = json.loads(app.last_report.read_text(encoding="utf-8"))
+        self.assertFalse(report["delete_source"])
+        self.assertEqual(len(app.preview.conflicts), 32)
+        self.assertEqual(app.status_label["text"], "整理完成")
+
+    def test_delete_requires_explicit_choice_and_preserves_partial_archive(self):
+        self.package("全部.zip")
+        self.package("部分.zip", partial=True)
+        app = self.app
+        app.extract_check.invoke()
+        app.selection_buttons["images"].invoke()
+        self.wait()
+        app.delete_check.invoke()
+        self.assertEqual(app.start_btn.kind, "danger")
+        app.start_btn.invoke()
+        self.wait()
+        self.assertFalse((self.source / "全部.zip").exists())
+        self.assertTrue((self.source / "部分.zip").exists())
+        self.assertFalse(app.delete_var.get())
+        self.assertEqual(app.start_btn.kind, "primary")
+
+    def test_stale_results_cancel_and_invalid_paths_cannot_start(self):
+        (self.source / "图.png").write_bytes(self.image)
+        app = self.app
+        app._start_scan()
+        self.wait()
+        token, old = app.generation, app.preview
+        app.delete_check.invoke()
+        app.source_var.set(str(self.base / "missing"))
+        self.assertFalse(app.delete_var.get())
+        self.assertFalse(app.start_btn.enabled)
+        app.worker_queue.put(("preview", token-1, old, 0, None))
+        self.wait()
+        self.assertIsNone(app.preview)
+        self.assertEqual(app.status_label["text"], "无法生成预览")
+        app.source_var.set(str(self.source))
+        app.cancel_btn.invoke()
+        self.assertFalse(app.scanning)
+        app._start_run()
+        self.assertFalse(app.busy)
+        self.assertFalse(self.output.exists())
+
+    def test_slow_scan_can_be_cancelled_while_tk_handles_input(self):
+        app = self.app
+        started, stopped = threading.Event(), threading.Event()
+        original = app.organizer.scan
+
+        def delayed(*args, **kwargs):
+            started.set()
+            kwargs["cancel_event"].wait(5)
+            stopped.set()
+            return original(*args, **kwargs)
+
+        with patch.object(app.organizer, "scan", delayed):
+            app._start_scan()
+            self.wait(started.is_set)
+            self.assertTrue(app.scanning)
+            app.cancel_btn.invoke()
+            self.wait(stopped.is_set)
+        self.assertIsNone(app.preview)
+        self.assertEqual(app.status_label["text"], "扫描已取消")
+
+    def test_editing_filters_mid_scan_reuses_the_inventory(self):
+        self.package("图集.zip", partial=True)
+        app = self.app
+        started, release = threading.Event(), threading.Event()
+        original = app.organizer.scan
+
+        def delayed(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return original(*args, **kwargs)
+
+        with patch.object(app.organizer, "scan", side_effect=delayed) as mock:
+            app.extract_check.invoke()
+            self.wait(started.is_set)
+            app.selection_buttons["images"].invoke()
+            app.categorize_toggle.invoke()
+            release.set()
+            self.wait()
+            mock.assert_called_once()
+        self.assertEqual([row.target for row in app.preview.files], [self.output / "封面.png"])
+
+    def test_cancel_after_progress_burst_retains_partial_packages(self):
+        for i in range(12):
+            self.package(f"{i:02}.zip", partial=True)
+        app = self.app
+        app.extract_check.invoke()
+        app.selection_buttons["images"].invoke()
+        self.wait()
+        original = app.organizer.execute
+
+        def pause_after_ten(plan, **kwargs):
+            publish = kwargs["progress"]
+
+            def progress(event):
+                publish(event)
+                if event.done == 10:
+                    kwargs["cancel_event"].wait(8)
+
+            kwargs["progress"] = progress
+            return original(plan, **kwargs)
+
+        with patch.object(app.organizer, "execute", pause_after_ten):
+            app.delete_check.invoke()
+            app.start_btn.invoke()
+            self.wait(lambda: app.progress["value"] == 10)
+            self.assertFalse(app.categorize_toggle.enabled)
+            app.cancel_btn.invoke()
+            self.wait()
+        self.assertEqual(len(list(self.source.glob("*.zip"))), 12)
+        self.assertEqual(len(list((self.output / "图片").glob("*.png"))), 10)
+        self.assertTrue(json.loads(app.last_report.read_text(encoding="utf8"))["cancelled"])
+        self.assertFalse(app.delete_var.get())
+        self.assertEqual(app.status_label["text"], "整理已取消")
