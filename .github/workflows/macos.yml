@@ -52,7 +52,13 @@ jobs:
       - name: Run tests including Tk and filesystem integration
         run: |
           export HOME="$(mktemp -d)"
-          python -m unittest discover -s tests -v
+          python - <<'PY'
+          import faulthandler
+          import unittest
+          # Capture Python and Tk thread stacks before the runner's hard timeout.
+          faulthandler.dump_traceback_later(180, exit=True)
+          unittest.main(module=None, argv=["unittest", "discover", "-s", "tests", "-v"])
+          PY
       - name: Exercise installed commands and both source launchers away from checkout
         run: |
           test -x TidyFiles.command && test -x start.sh

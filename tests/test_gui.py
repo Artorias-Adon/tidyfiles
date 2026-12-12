@@ -161,12 +161,17 @@ class WindowTests(Fixtures):
 
     def test_queue_editor_safe_reload_preview_execution_and_history(self):
         app = self.app
+        # A transient queue window needs a mapped owner on Aqua.
+        self.root.deiconify()
+        self.root.update_idletasks()
         path = self.source / "资料.txt"
         path.write_bytes(b"hello")
         self.wait()
         app.queue_btn.invoke()
         dialog = app.queue_dialog
         self.addCleanup(lambda: app.queue_dialog and app.queue_dialog.close())
+        self.wait()
+        self.assertTrue(dialog.winfo_ismapped())
         self.assertFalse(dialog.preview_btn.enabled)
         self.assertFalse(dialog.run_btn.enabled)
         app.delete_var.set(True)

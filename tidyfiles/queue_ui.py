@@ -286,7 +286,9 @@ class QueueDialog(tk.Toplevel):
         if rows:
             iid = str(min(index, len(rows)-1))
             self.listing.selection_set(iid)
-            self.listing.see(iid)
+            # A new or withdrawn transient has no scrollable viewport yet.
+            if self.listing.winfo_ismapped():
+                self.listing.see(iid)
         else:
             self.heading.configure(text="还没有执行记录" if self.history else "队列为空")
             self.note.configure(text="这里会显示执行结果和可恢复的操作。" if self.history else
