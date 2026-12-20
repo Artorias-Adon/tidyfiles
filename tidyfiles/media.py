@@ -148,10 +148,16 @@ class Review:
     issues: dict[Path, tuple[str, str]] = field(default_factory=dict)
     filtered: int = 0
     groups: int = 0
+    companions: dict[Path, tuple[Path, ...]] = field(default_factory=dict)
+    excluded_companions: int = 0
 
     def selected(self, path):
         info = self.items.get(path)
         return info is not None and path not in self.options.exclude and info.owner not in self.options.exclude
+
+    def companion_owners(self, path, excluded):
+        """Use the same selection for the live gallery and the final plan."""
+        return [] if path in excluded else [p for p in self.companions[path] if p not in excluded]
 
 
 def _tool(name):
@@ -390,7 +396,12 @@ def _group(review, cancel):
 
 
 def _associations(files, cancel):
-    videos = {(e.source.parent, e.source.stem.casefold()): e.source for e in files if e.category.key == "videos"}
+    videos = {}
+    for entry in files:
+        check_cancel(cancel)
+        if entry.category.key == "videos":
+            path = entry.source
+            videos.setdefault((path.parent, path.stem.casefold()), []).append(path)
     links = {}
     for entry in files:
         check_cancel(cancel)
@@ -410,8 +421,8 @@ def _associations(files, cancel):
         else:
             continue
         for name in names:
-            if owner := videos.get((path.parent, name)):
-                links[path] = owner
+            if owners := videos.get((path.parent, name)):
+                links[path] = owners
                 break
     return links
 
@@ -457,9 +468,20 @@ def inspect_media(opts, entries, files, cancel, progress=None):
     if links:
         for entry in files:
             check_cancel(cancel)
-            owner = links.get(entry.source)
-            if owner in review.items:
-                review.items[entry.source] = Info(entry.source, "companion", entry.size, 0, 0, "", "", owner=owner)
+            path = entry.source
+            if path not in links:
+                continue
+            candidates = tuple(p for p in links[path] if p in review.items)
+            if not candidates:
+                continue
+            review.companions[path] = candidates
+            owners = review.companion_owners(path, opts.exclude)
+            if not owners:
+                review.excluded_companions += 1
+            elif len(owners) == 1:
+                review.items[path] = Info(path, "companion", entry.size, 0, 0, "", "", owner=owners[0])
+            else:
+                review.issues[path] = ("ambiguous_companion", "有多个同名视频，已跳过关联文件。请只选一个视频后重新预览。")
     if opts.similar:
         _group(review, cancel)
     if progress:

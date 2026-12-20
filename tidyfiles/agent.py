@@ -234,7 +234,7 @@ def _outcome(args, inventory, view, result, delete, plan_id, confirm):
     completed = view.writes
     if review := plan.media:
         summary.update(similar_groups=review.groups, media_filtered=review.filtered,
-                       media_excluded=sum(not review.selected(p) for p in review.items),
+                       media_excluded=review.excluded_companions + sum(not review.selected(p) for p in review.items),
                        conversions=sum(bool(r.output.convert) for r in view.files))
     if result is not None:
         completed = sum(item.written for item in result.outcomes)

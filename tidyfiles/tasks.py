@@ -268,7 +268,8 @@ def capabilities():
         ],
         "media": {
             "operation": "organize", "scope": "Ordinary media files only. No extract or delete_source. "
-            "Only matching videos bring same-directory subtitles and covers with companions=true.",
+            "With companions=true, subtitles and covers require one selected matching video in the same "
+            "directory. Multiple matches skip the companion with an ambiguous_companion issue.",
             "requirements": "Images: pillow. Videos: ffprobe. Optional video thumbnails: ffmpeg.",
             "review": "Use --preview --details. file.media has dimensions, codec, seconds, captured, "
                       "similar_group, recommended. Grouping never suppresses a file. Set media.exclude to "

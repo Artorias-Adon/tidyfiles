@@ -480,8 +480,6 @@ class MediaDialog(tk.Toplevel):
         self.inventory, self.view = inventory, view
         review = view.plan.media
         self.counts = Counter(i.group for i in review.items.values() if not i.owner)
-        self.companions = [i for i in review.items.values() if i.owner]
-        self.links = Counter(i.owner for i in self.companions if i.path not in self.excluded)
         self.items = sorted((i for i in review.items.values() if not i.owner),
                             key=lambda i: (i.group or review.groups+1, not i.recommended, str(i.path)))
         missing = [key for key, data in tools.items() if not data["available"]]
@@ -489,8 +487,8 @@ class MediaDialog(tk.Toplevel):
                                   fg=WARNING if missing else SUCCESS)
         self.tabs[0].update_style(text=f"全部媒体  {len(self.items):,}")
         self.tabs[1].update_style(text=f"相似组  {review.groups:,}", enabled=bool(review.groups))
-        self.show(self.group_only and bool(review.groups))
         self.update_count()
+        self.show(self.group_only and bool(review.groups))
 
     def show(self, grouped):
         if not self.view:
@@ -512,11 +510,21 @@ class MediaDialog(tk.Toplevel):
     def update_count(self):
         review = self.view.plan.media
         selected = sum(i.path not in self.excluded for i in self.items)
-        skipped = len(review.issues)
+        self.links.clear()
+        ambiguous = 0
+        for path in review.companions:
+            owners = review.companion_owners(path, self.excluded)
+            if len(owners) == 1:
+                self.links[owners[0]] += 1
+            elif owners:
+                ambiguous += 1
+        skipped = sum(code != "ambiguous_companion" for code, _ in review.issues.values())
         text = f"选中 {selected:,} / {len(self.items):,} 个媒体   ·   筛除 {review.filtered:,} 个"
+        if ambiguous:
+            text = f"已跳过 {ambiguous} 个关联文件，请只选一个同名视频   ·   {text}"
         if skipped:
             text += f"   ·   {skipped} 个异常，应用后查看"
-        self.status.configure(text=text, fg=WARNING if skipped else TEXT)
+        self.status.configure(text=text, fg=WARNING if skipped or ambiguous else TEXT)
         self.apply_btn.update_style(enabled=bool(selected))
         self.restore_btn.update_style(enabled=bool(self.excluded))
 
@@ -528,7 +536,6 @@ class MediaDialog(tk.Toplevel):
     def restore(self):
         if not self.busy and self.view:
             self.excluded.clear()
-            self.links = Counter(i.owner for i in self.companions)
             self.update_count()
             self.gallery.paint()
 

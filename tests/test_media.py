@@ -233,6 +233,35 @@ class MediaTests(unittest.TestCase):
         self.assertIn("日期未知", view.files[0].target.parts)
         self.assertFalse(media.Media(kind="videos", min_seconds=1).matches(info))
 
+    def test_ambiguous_companions_only_follow_a_unique_selected_video(self):
+        mp4, mkv, subtitle, cover = [self.src / name for name in
+                                     ("日出.mp4", "日出.mkv", "日出.zh.srt", "日出.cover.jpg")]
+        for path in (mp4, mkv, subtitle, cover):
+            path.write_bytes(path.suffix.encode())
+        engine = Organizer()
+        inventory = engine.scan(self.src)
+
+        def probe(entry, cancel):
+            codec = "h264" if entry.source == mp4 else "hevc"
+            return media.Info(entry.source, "videos", entry.size, 160, 90, "", codec)
+
+        def plan(**filters):
+            with patch("tidyfiles.media._probe", side_effect=probe):
+                return engine.build_plan(inventory, self.out, media=media.Media(
+                    kind="both", companions=True, **filters))
+
+        ambiguous = plan()
+        self.assertEqual({f.entry.source for f in ambiguous.files}, {mp4, mkv})
+        self.assertEqual(set(ambiguous.media.issues), {subtitle, cover})
+        self.assertEqual(ambiguous.media.issues[subtitle][0], "ambiguous_companion")
+        for selected, expected in [(plan(codecs=("h264",)), mp4), (plan(exclude={mp4}), mkv)]:
+            self.assertFalse(selected.media.issues)
+            self.assertEqual({f.entry.source for f in selected.files}, {expected, subtitle, cover})
+            self.assertEqual(selected.media.items[subtitle].owner, expected)
+            self.assertEqual(selected.media.items[cover].owner, expected)
+        self.assertFalse(plan(exclude={subtitle, cover}).media.issues)
+        self.assertFalse(plan(exclude={mp4, mkv}).files)
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg and ffprobe")
     def test_real_video_and_companions_do_not_duplicate_or_mix(self):
         for directory in ("手机", "相机"):
@@ -260,3 +289,26 @@ class MediaTests(unittest.TestCase):
             self.assertEqual(video.with_suffix(".zh-CN.srt").read_bytes(), video.with_suffix(".cover.jpg").read_bytes())
         self.task["media"].update(min_seconds=2)
         self.assertEqual(self.call(self.task)["summary"]["will_write"], 0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg and ffprobe")
+    def test_ambiguous_subtitle_json_preview_and_execution(self):
+        video = self.src / "片段.mp4"
+        alternate = video.with_suffix(".mkv")
+        subtitle = video.with_suffix(".srt")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=32x32:duration=1",
+                        "-c:v", "mpeg4", "-threads", "1", str(video)], check=True, timeout=15)
+        shutil.copyfile(video, alternate)
+        subtitle.write_bytes(b"subtitles")
+        self.task["media"].update(kind="videos", companions=True)
+        preview = self.call(self.task, "--preview", code=3)
+        self.assertEqual(preview["issues"][0]["code"], "ambiguous_companion")
+        self.assertEqual(preview["summary"]["will_write"], 2)
+        self.task["media"]["exclude"] = [str(alternate)]
+        chosen = self.call(self.task, "--preview")
+        self.assertNotEqual(chosen["plan_id"], preview["plan_id"])
+        result = self.call(self.task, "--execute", "--confirm", chosen["plan_id"])
+        self.assertEqual(result["summary"]["media_excluded"], 1)
+        self.assertEqual(result["summary"]["written"], 2)
+        companion, = [row for row in result["details"] if row["media"]["kind"] == "companion"]
+        self.assertEqual(companion["media"]["owner"], str(video))
+        self.assertEqual(Path(companion["target"]).read_bytes(), subtitle.read_bytes())

@@ -203,6 +203,38 @@ class WindowTests(WindowFixture):
         table.destroy()
         self.assertNotIn(pending, self.root.tk.call("after", "info"))
 
+    def test_gallery_resolves_companions_as_selection_changes(self):
+        from tidyfiles.media import Info, Media
+
+        for name in ("影片.mp4", "影片.mkv", "影片.srt"):
+            (self.source / name).touch()
+        self.wait()
+        self.root.deiconify()
+        self.root.update_idletasks()
+        app = self.app
+        app.media = Media(kind="videos", companions=True)
+        def probe(entry, cancel):
+            return Info(entry.source, "videos", entry.size, 160, 90, "", "h264")
+
+        with patch("tidyfiles.media._probe", side_effect=probe), \
+                patch("tidyfiles.media_ui.thumbnail", return_value=self.image):
+            app.media_btn.invoke()
+            dialog = app.media_dialog
+            self.addCleanup(lambda: app.media_dialog and app.media_dialog.close())
+            self.wait(lambda: not dialog.busy)
+            first, second = dialog.items
+            self.assertIn("同名视频", dialog.status["text"])
+            self.assertFalse(dialog.links)
+            dialog.toggle(first)
+            self.assertEqual(dialog.links, {second.path: 1})
+            dialog.restore()
+            self.assertFalse(dialog.links)
+            dialog.toggle(second)
+            dialog.apply_btn.invoke()
+            self.wait()
+        self.assertEqual(app.preview.plan.media.items[self.source / "影片.srt"].owner, first.path)
+        self.assertEqual(app.preview.writes, 2)
+
     def test_media_virtual_scroll_review_keep_and_queue_round_trip(self):
         try:
             from PIL import Image

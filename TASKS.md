@@ -135,6 +135,8 @@ with tempfile.TemporaryDirectory() as folder:
 | `convert` | 可选 `jpg`、`png`、`webp`。转换静态图片，校正方向，JPG 透明区填白。输出不复制 EXIF 等源元数据。先重新解码临时文件核对格式和尺寸，再核对发布前后的 SHA-256。执行明细返回输出摘要。保留原件，转换副本不可撤销。 |
 | `companions` | 默认关闭。开启时给每个入选视频建立子目录，附带同目录同名字幕、封面或 NFO，如 `片名.zh-CN.srt`、`片名.ass`、`片名.cover.jpg`、`片名.png`。关联文件随主视频选取，额外带入，不受主文件的类型或大小过滤，仍遵守 `exclude` 和同名策略。行内 `media.kind` 为 `companion`，`media.owner` 指向视频。 |
 
+同一目录内，若筛选和 `media.exclude` 生效后仍有多个同名视频匹配同一个关联文件，程序会跳过该关联文件，并在 `issues` 和 `media_issue` 明细中返回 `ambiguous_companion`。其他可写入的视频仍会处理，此时状态为 `partial`。如需带上字幕或封面，请在预览阶段只保留一个匹配的视频，再重新预览并确认新计划。也可以将无需输出的关联文件加入 `media.exclude`。
+
 媒体任务仅处理普通文件，拒绝同时指定 `extract:true` 或 `delete_source:true`。如需处理包内媒体，先单独执行提取，再对输出目录发起一次新调用。静态图转换不处理多帧文件，图片上限 5000 万像素。视频工具单次读取超时为 20 秒。支持的容器和编解码器取决于本机组件。仅做视频筛选时无需 Pillow。
 
 媒体分析期间 `--progress` 可返回 `event=media`、`done`、`total`。摘要中 `similar_groups` 为人工排除前的候选组数，`media_filtered` 为被媒体条件过滤的数量，`media_excluded` 为手动排除及随主视频排除的数量，`conversions` 为计划转换数，`converted` 为实际转换数。组件缺失或无法读取时，检查 `issues[].code` 的 `media_backend_unavailable`、`media_unreadable`，明细中有 `media_issue` 行。只有问题项时返回 `failed`，同时存在可处理项时按通用规则返回 `partial`。分析阶段未入选的文件不在可重试的写入清单内，修复输入或安装组件后应重新预览。
