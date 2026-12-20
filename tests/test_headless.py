@@ -65,6 +65,22 @@ class HeadlessTests(unittest.TestCase):
             self.assertEqual(__main__.main(), 0)
             gui.main.assert_called_once_with()
 
+    def test_typescript_ts_rule_matches_cli_type_listing_and_capabilities(self):
+        response = self.invoke("--list-types")
+        listed = {}
+        for line in response.stdout.decode("utf-8").splitlines():
+            parts = line.split()
+            if parts and parts[0] in {"videos", "code"}:
+                listed[parts[0]] = {part.rstrip(",") for part in parts[2:]}
+        self.assertIn("ts", listed["code"])
+        self.assertNotIn("ts", listed["videos"])
+        self.assertTrue({"m2ts", "mts"} <= listed["videos"])
+        info = json.loads(self.invoke("capabilities", "--json").stdout.decode("utf-8"))
+        self.assertEqual(set(info["types"]["code"]["extensions"]), listed["code"])
+        self.assertEqual(set(info["types"]["videos"]["extensions"]), listed["videos"])
+        self.assertIn("TypeScript", info["classification"])
+        self.assertIn(".ts", info["classification"])
+
     def test_no_optional_imports_relative_paths_retry_and_confirmation(self):
         for module in ("tkinter", "PIL", "cv2", "ffmpeg"):
             (self.root / f"{module}.py").write_text("raise AssertionError('optional import')", encoding="ascii")

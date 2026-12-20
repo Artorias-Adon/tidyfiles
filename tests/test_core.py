@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tidyfiles.categories import (
+    CATEGORIES,
     CATEGORY_BY_KEY,
     category_for,
     resolve_category,
@@ -31,6 +32,22 @@ class CategoryTests(unittest.TestCase):
         self.assertEqual(category_for("Photo.JPG").key, "images")
         self.assertEqual(category_for("archive.tar.gz").key, "archives")
         self.assertEqual(category_for("main.PY").key, "code")
+
+    def test_typescript_ts_is_code_and_transport_stream_containers_are_videos(self) -> None:
+        for name in ("app.ts", "types.d.ts", "Component.TS", "view.tsx"):
+            self.assertEqual(category_for(name).key, "code", name)
+        for name in ("clip.m2ts", "record.mts", "CLIP.MTS"):
+            self.assertEqual(category_for(name).key, "videos", name)
+
+    def test_extension_table_has_one_owner_per_extension_and_matches_classification(self) -> None:
+        owners: dict[str, str] = {}
+        for category in CATEGORIES:
+            for extension in category.extensions:
+                self.assertNotIn(extension, owners, f"{extension} 同时属于 {owners.get(extension)} 和 {category.key}")
+                owners[extension] = category.key
+                self.assertEqual(category_for(f"sample.{extension}").key, category.key)
+        self.assertEqual(owners["ts"], "code")
+        self.assertEqual(sum(len(category.extensions) for category in CATEGORIES), len(owners))
 
     def test_known_filename_without_extension(self) -> None:
         self.assertEqual(category_for("Dockerfile").key, "code")

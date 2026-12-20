@@ -10,7 +10,7 @@ python -m tidyfiles run --config task.json --json --preview --details
 python -m tidyfiles run --config task.json --json --execute
 ```
 
-第一条命令返回协议 `version`、软件 `app_version`、`operations`、单任务结构 `schema`、队列结构 `queue_schema`、记录结构 `record_schema`、恢复用法 `recovery`、分类及扩展名 `types`、本机解压后端 `backends`、输出上限 `limits`、`exit_codes` 和最小任务 `example`。后端探测取决于本进程的 PATH 和本机安装，列出的解码器不保证每个包都能成功读取。
+第一条命令返回协议 `version`、软件 `app_version`、`operations`、单任务结构 `schema`、队列结构 `queue_schema`、记录结构 `record_schema`、恢复用法 `recovery`、分类规则 `classification`、分类及扩展名 `types`、本机解压后端 `backends`、输出上限 `limits`、`exit_codes` 和最小任务 `example`。`types` 每个扩展名只出现在一个分类中，并与 `classification`、桌面和传统 CLI 的默认归类一致。后端探测取决于本进程的 PATH 和本机安装，列出的解码器不保证每个包都能成功读取。
 
 把以下内容保存为 UTF-8 的 `task.json` 即可预览当前工作目录第一层。配置文件本身会从扫描中排除。执行会把选中的文件复制到当前目录的「整理结果」下。
 
@@ -227,7 +227,7 @@ def run_private(task_file, password_bytes):
 | `archives` / `compression` | 按操作选择适用字段，见上方压缩包任务。 |
 | `media` | 可选图片、视频筛选及输出规则，见[媒体任务](#媒体任务)。 |
 | `recursive` | 默认 `true`。关闭时分别扫描每个来源的第一层。 |
-| `types` | 内置分类 key 数组，如 `["images","documents"]`。省略选全部。平铺时仍生效。 |
+| `types` | 内置分类 key 数组，如 `["images","documents"]`。省略选全部。平铺时仍生效。通常按最后一段扩展名、不区分大小写匹配（少量已知文件名例外）；`.ts` 默认归 `code`（TypeScript），`.mts`、`.m2ts` 归 `videos`。原始 `.ts` 录像可在 `folders` 中指定视频输出目录，但类型筛选和汇总仍计入 `code`，也不参与视频媒体分析。 |
 | `extract` / `archive_tool` | 解压默认关闭。开启后按成员类型跨包合并，普通文件一起整理。工具可选 `auto`（默认）、`builtin`、`bsdtar`，仅在开启解压时指定。JSON 不接受任意可执行文件路径。 |
 | `filters.extensions` | 后缀数组，不区分大小写，可带前导点。按最后一个后缀判断，例如 `tar.gz` 用 `gz`。 |
 | `filters.keywords` | 文件名子串数组，不区分大小写，含扩展名，不含目录。列表内任意一项匹配即可，不同筛选条件之间取交集。 |

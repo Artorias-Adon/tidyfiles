@@ -47,7 +47,8 @@ CATEGORIES: tuple[Category, ...] = (
         frozenset(
             {
                 "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v",
-                "mpg", "mpeg", "m2ts", "mts", "ts", "3gp", "ogv", "rmvb",
+                # ".ts" defaults to TypeScript source in the code category below.
+                "mpg", "mpeg", "m2ts", "mts", "3gp", "ogv", "rmvb",
             }
         ),
     ),
@@ -167,11 +168,23 @@ CATEGORY_BY_KEY: dict[str, Category] = {category.key: category for category in C
 CATEGORY_BY_FOLDER: dict[str, Category] = {category.folder: category for category in CATEGORIES}
 OTHER_CATEGORY = CATEGORY_BY_KEY["other"]
 
-_EXTENSION_INDEX: dict[str, Category] = {
-    extension: category
-    for category in CATEGORIES
-    for extension in category.extensions
-}
+
+def _index_extensions(categories: tuple[Category, ...]) -> dict[str, Category]:
+    """Map each extension to exactly one category so declarations cannot drift."""
+
+    index: dict[str, Category] = {}
+    for category in categories:
+        for extension in category.extensions:
+            if extension in index:
+                raise ValueError(
+                    f"扩展名 {extension} 同时属于 {index[extension].key} 和 {category.key}"
+                )
+            index[extension] = category
+    return index
+
+
+_EXTENSION_INDEX: dict[str, Category] = _index_extensions(CATEGORIES)
+
 
 # A few common extension-less source files worth recognising.
 _FILENAME_INDEX: dict[str, Category] = {

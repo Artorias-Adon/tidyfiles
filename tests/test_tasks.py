@@ -70,6 +70,27 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(payload["mode"], "preview")
         self.assertFalse((self.root / self.task["destination"]).exists())
 
+    def test_typescript_ts_is_code_for_agent_filters_and_capabilities(self):
+        (self.src / "示例.ts").write_text("export const answer: number = 42;\n", encoding="utf-8")
+        info = self.cli("capabilities", "--json")
+        self.assertIn("ts", info["types"]["code"]["extensions"])
+        self.assertNotIn("ts", info["types"]["videos"]["extensions"])
+        self.task["types"] = ["videos"]
+        self.assertEqual(self.invoke("--preview")["summary"]["planned_sources"], 0)
+        self.task["types"] = ["code"]
+        preview = self.invoke("--preview", "--details")
+        self.assertEqual(preview["summary"]["planned_sources"], 1)
+        row = next(item for item in preview["details"] if item["kind"] == "file")
+        self.assertEqual(row["category"], "code")
+        self.assertEqual(Path(row["target"]).parent.name, "代码")
+        self.assertEqual(Path(row["target"]).name, "示例.ts")
+        self.task["folders"] = {"ts": "视频"}
+        routed = self.invoke("--preview", "--details")
+        routed = next(item for item in routed["details"] if item["kind"] == "file")
+        self.assertEqual(routed["category"], "code")
+        self.assertEqual(Path(routed["target"]).parent.name, "视频")
+        self.assertFalse(self.out.exists())
+
     def test_file_stdin_preview_progress_bounded_details_retry_and_output_exclusion(self):
         for name in ("第一 张.png", "第二 张.png", "第三 张.png"):
             (self.src / name).write_bytes(b"image")

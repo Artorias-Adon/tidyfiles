@@ -203,6 +203,17 @@ class WindowTests(WindowFixture):
         table.destroy()
         self.assertNotIn(pending, self.root.tk.call("after", "info"))
 
+    def test_typescript_ts_is_only_counted_and_previewed_as_code(self):
+        app = self.app
+        (self.source / "示例.ts").write_text("export const answer: number = 42;\n", encoding="utf-8")
+        self.wait()
+        self.assertEqual(app.inventory.counts["code"], 1)
+        self.assertEqual(app.inventory.counts["videos"], 0)
+        self.assertEqual(app.chips["code"].count, 1)
+        self.assertEqual(app.chips["videos"].count, 0)
+        self.assertEqual([row.target for row in app.preview.files], [self.output / "代码" / "示例.ts"])
+        self.assertTrue(app.start_btn.enabled)
+
     def test_gallery_resolves_companions_as_selection_changes(self):
         from tidyfiles.media import Info, Media
 

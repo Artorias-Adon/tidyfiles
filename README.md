@@ -203,7 +203,7 @@ python -m venv .venv
 | 分类 | 输出文件夹 | 常见扩展名 |
 | --- | --- | --- |
 | 图片 | `图片/` | jpg, jpeg, png, gif, webp, svg, heic, raw … |
-| 视频 | `视频/` | mp4, mkv, avi, mov, webm, m4v … |
+| 视频 | `视频/` | mp4, mkv, avi, mov, webm, m4v, m2ts, mts … |
 | 音频 | `音频/` | mp3, wav, flac, aac, ogg, m4a … |
 | 文档 | `文档/` | pdf, docx, pptx, txt, md, epub … |
 | 表格数据 | `表格数据/` | xlsx, csv, json, yaml, xml, sqlite … |
@@ -215,6 +215,8 @@ python -m venv .venv
 | 其他 | `其他/` | 未匹配到以上类型的文件 |
 
 分类表位于 [`tidyfiles/categories.py`](tidyfiles/categories.py)，欢迎通过 PR 补充常见扩展名。
+
+`.ts` 默认按 TypeScript 源码归入「代码」，`tsx` 和 `d.ts` 同样如此；现有表中的 `.mts`、`.m2ts` 仍归「视频」。原始 MPEG-TS 录像如果就叫 `.ts`，仅凭扩展名无法与 TypeScript 区分，默认仍按代码处理。需要放进视频目录时，可在「多源与高级规则 → 输出目录」或 JSON 的 `folders` 中设置 `ts = 视频`（JSON 为 `{"ts": "视频"}`）。自定义目录只改变输出位置，类型筛选和汇总仍把它算作代码，媒体规则也不会把它当作视频分析。
 
 ## Agent 无界面入口
 

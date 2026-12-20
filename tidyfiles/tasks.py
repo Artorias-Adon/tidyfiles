@@ -288,6 +288,10 @@ def capabilities():
             "limits": {"max_depth": MAX_DEPTH, "bytes_per_archive": MAX_BYTES,
                        "members_per_archive": MAX_MEMBERS, "nested_per_archive": MAX_NESTED},
         },
+        "classification": "Case-insensitive, normally by the last extension; a few known filenames such as "
+                          "Dockerfile are code. '.ts' is TypeScript source (code); MPEG transport stream "
+                          "containers '.mts' and '.m2ts' are videos. A raw '.ts' recording stays code: folders "
+                          "can choose its output directory, but media rules do not analyze it as a video.",
         "types": {c.key: {"folder": c.folder, "extensions": sorted(c.extensions)} for c in CATEGORIES},
         "backends": {
             **backends(),
