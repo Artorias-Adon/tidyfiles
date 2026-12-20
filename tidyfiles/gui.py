@@ -54,6 +54,8 @@ class TidyFilesApp:
         self.extra_sources = ()
         self.source_var = tk.StringVar(value=settings["source"])
         self.destination_var = tk.StringVar(value=settings["destination"])
+        self.restored_source = bool(settings["source"])
+        self.restored_destination = bool(settings["destination"])
         self.recursive_var = tk.BooleanVar(value=settings["recursive"])
         self.categorize_var = tk.BooleanVar(value=settings["categorized"])
         self.delete_var = tk.BooleanVar(value=False)
@@ -93,7 +95,7 @@ class TidyFilesApp:
         self._delete_changed()
         self._idle()
         self.source_var.trace_add("write", self._source_changed)
-        self.destination_var.trace_add("write", lambda *_: self._schedule(delay=320))
+        self.destination_var.trace_add("write", self._destination_changed)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.bind("<Control-o>", lambda e: self._browse(True))
         root.bind("<F5>", lambda e: self._start_scan())
@@ -441,10 +443,12 @@ class TidyFilesApp:
         self.detail_label.configure(text=fit(self.status_detail, self.fonts["small"],
                                              self.detail_label.winfo_width()-4))
 
-    def _empty(self, title, hint, browse=False):
+    def _empty(self, title, hint, browse_source=None):
         self.empty_title.configure(text=title)
         self.empty_hint.configure(text=hint)
-        if browse:
+        if browse_source is not None:
+            self.empty_btn.update_style(text="选择源文件夹" if browse_source else "选择输出文件夹",
+                                        command=lambda: self._browse(browse_source))
             self.empty_btn.pack(pady=(self.p(16), 0))
         else:
             self.empty_btn.pack_forget()
@@ -452,7 +456,7 @@ class TidyFilesApp:
 
     def _idle(self):
         self._update_preview(None)
-        self._empty("选择要整理的文件夹", "自动扫描并预览每个文件的去向", True)
+        self._empty("选择要整理的文件夹", "自动扫描并预览每个文件的去向", browse_source=True)
         key = "⌘O" if self.p.aqua else "Ctrl + O"
         self._status(MUTED, "准备就绪", f"选择源文件夹，或按 {key} 浏览")
 
@@ -891,6 +895,7 @@ class TidyFilesApp:
             self.cancel_btn.pack_forget()
 
     def _source_changed(self, *_args):
+        self.restored_source = False
         self.media = None
         self.archives = ArchiveOptions()
         self.password = None
@@ -898,6 +903,10 @@ class TidyFilesApp:
         self.rules = replace(self.rules, cleanup_empty=False)
         self._rules_changed()
         self._schedule(delay=320, force=True)
+
+    def _destination_changed(self, *_args):
+        self.restored_destination = False
+        self._schedule(delay=320)
 
     def _start_scan(self):
         self._schedule(delay=0, force=True)
@@ -949,10 +958,18 @@ class TidyFilesApp:
         token, messages = self.generation, self.worker_queue
         cached, organizer = self.inventory, self.organizer
         password = self.password
+        restored = ((self.restored_source, options.source, True),
+                    (self.restored_destination, options.destination, False))
 
         def work():
             start = time.perf_counter()
             try:
+                # A saved location may refer to a disconnected disk. New destinations
+                # entered by the user can still be created when the plan runs.
+                for saved, path, source in restored:
+                    if saved and path and not Path(path).expanduser().is_dir():
+                        messages.put(("missing", token, source, path))
+                        return
                 inventory, destination = scan(organizer, options, cached, cancel, password)
                 if cancel.is_set():
                     return
@@ -1138,6 +1155,13 @@ class TidyFilesApp:
                     self._status(ACCENT, "正在检查媒体", f"已检查 {args[1]:,} / {args[2]:,} 项")
                 elif kind == "preview":
                     self._ready(*args[1:])
+                elif kind == "missing":
+                    _, source, path = args
+                    self._invalidate()
+                    self._update_controls()
+                    title = "上次的源文件夹不可用" if source else "上次的输出文件夹不可用"
+                    self._empty(title, "请检查磁盘连接，或重新选择文件夹", browse_source=source)
+                    self._status(WARNING, title, path)
                 elif kind == "error":
                     self._scan_error(args[1])
         self.poll = self.root.after(50, self._drain_queue)

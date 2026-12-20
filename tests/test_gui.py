@@ -161,6 +161,31 @@ class WindowFixture(Fixtures):
             time.sleep(.01)
 
 
+class RestoredWindowTests(WindowFixture):
+    def settings(self):
+        return dict(DEFAULT_SETTINGS, source=str(self.base / "旧目录"), destination=str(self.output),
+                    selected_categories=["images"], recursive=False)
+
+    def test_reselect_saved_paths_without_writing(self):
+        app = self.app
+        (self.source / "图.png").write_bytes(self.image)
+        self.wait()
+        self.assertIn("源文件夹", app.empty_title["text"])
+        self.assertFalse(app.start_btn.enabled)
+        with patch("tidyfiles.gui.filedialog.askdirectory", side_effect=[str(self.source), str(self.base / "新目录")]):
+            app.empty_btn.invoke()
+            self.wait()
+            self.assertIn("输出文件夹", app.empty_title["text"])
+            self.assertFalse(app.start_btn.enabled)
+            app.empty_btn.invoke()
+            self.wait()
+        self.assertEqual(app.preview.plan.destination, self.base / "新目录")
+        self.assertEqual(app.preview.writes, 1)
+        self.assertEqual(app._options().selected, {"images"})
+        self.assertFalse(app.recursive_var.get() or app.delete_var.get())
+        self.assertFalse(self.output.exists() or (self.base / "新目录").exists())
+
+
 class WindowTests(WindowFixture):
     def setUp(self):
         super().setUp()
