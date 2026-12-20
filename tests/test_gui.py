@@ -110,7 +110,10 @@ class DesktopPreviewTests(Fixtures):
         self.assertEqual(view.files[-1].target.read_bytes(), b"ordinary")
 
 
-class WindowTests(Fixtures):
+class WindowFixture(Fixtures):
+    def settings(self):
+        return dict(DEFAULT_SETTINGS)
+
     def setUp(self):
         super().setUp()
         try:
@@ -125,7 +128,7 @@ class WindowTests(Fixtures):
         self.addCleanup(self.root.destroy)
         from tidyfiles import gui
 
-        for target, value in (("tidyfiles.gui.load_settings", dict(DEFAULT_SETTINGS)),
+        for target, value in (("tidyfiles.gui.load_settings", self.settings()),
                               ("tidyfiles.paths.data_dir", self.base / "data"),
                               ("tidyfiles.gui.save_settings", True),
                               ("tidyfiles.gui.messagebox.askokcancel", True),
@@ -143,8 +146,6 @@ class WindowTests(Fixtures):
         self.app = gui.TidyFilesApp(self.root)
         self.addCleanup(lambda: self.root.after_cancel(self.app.poll))
         self.addCleanup(self.app._invalidate)
-        self.app.source_var.set(str(self.source))
-        self.app.destination_var.set(str(self.output))
 
     def wait(self, condition=None):
         app = self.app
@@ -158,6 +159,24 @@ class WindowTests(Fixtures):
             if time.monotonic() > deadline:
                 self.fail(app.status_detail)
             time.sleep(.01)
+
+
+class WindowTests(WindowFixture):
+    def setUp(self):
+        super().setUp()
+        self.app.source_var.set(str(self.source))
+        self.app.destination_var.set(str(self.output))
+
+    def test_destroy_cancels_idle_paint(self):
+        from tidyfiles.widgets import FileTable
+
+        self.root.update_idletasks()
+        table = FileTable(self.root, self.app.p, lambda row: None, lambda: None)
+        table._schedule()
+        pending = table._paint_id
+        self.assertIsNotNone(pending)
+        table.destroy()
+        self.assertNotIn(pending, self.root.tk.call("after", "info"))
 
     def test_media_virtual_scroll_review_keep_and_queue_round_trip(self):
         try:

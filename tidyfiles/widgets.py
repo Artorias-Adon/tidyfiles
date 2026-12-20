@@ -373,6 +373,12 @@ class FileTable(tk.Canvas):
         if self._paint_id is None:
             self._paint_id = self.after_idle(self._paint)
 
+    def destroy(self):
+        if self._paint_id is not None:
+            self.after_cancel(self._paint_id)
+            self._paint_id = None
+        super().destroy()
+
     def _scroll(self, action, value, unit=None):
         if action == "moveto":
             target = round(float(value) * len(self.rows))
